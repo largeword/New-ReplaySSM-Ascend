@@ -2,14 +2,14 @@
 # Distribute the longer rank-local checks first. Each child uses its own CANN cache.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cases=(dense7 moe7 dense3 moe3 smoke)
+cases=(dense7-tp2 dense3-tp2 dense7 moe7 dense3 moe3 smoke)
 cpus=$(nproc)
 jobs=$((cpus / 16))
 if ((jobs < 1)); then jobs=1; fi
 if ((jobs > ${#cases[@]})); then jobs=${#cases[@]}; fi
 jobs=${SIM_JOBS:-$jobs}
-if [[ ! "$jobs" =~ ^[1-5]$ || $# -ne 0 ]]; then
-    echo 'Usage: SIM_JOBS=1..5 scripts/test_simulator_matrix.sh' >&2
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ || "$jobs" -gt ${#cases[@]} || $# -ne 0 ]]; then
+    echo "Usage: SIM_JOBS=1..${#cases[@]} scripts/test_simulator_matrix.sh" >&2
     exit 2
 fi
 

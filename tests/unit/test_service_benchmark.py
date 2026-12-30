@@ -1,4 +1,5 @@
 import json
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,19 +26,65 @@ def test_stream_includes_producer_and_handles_multi_token_deltas(monkeypatch):
     assert client.post.call_args.kwargs["json"]["kv_transfer_params"] == transfer
 
 
-def test_compare_detects_mismatched_workload(tmp_path):
-    paths = []
-    for variant in service.VARIANTS:
+@pytest.fixture
+def reports(tmp_path):
+    cfg = service.load_config()
+    paths = {}
+    for variant, elapsed in (("native", 0.04), ("candidate", 0.02)):
         rows = [{"tokens": 8, "ttft_ms": 20, "tpot_ms": 3, "e2e_ms": 41, "output_sha256": "abc"}]
-        report = dict(variant=variant, workload={"mtp": 7}, summary=service.summarize(rows, 0.04), rows=rows)
+        report = dict(
+            variant=variant,
+            workload={"config": cfg, "requests": 1},
+            expected_launch=service.service_plan(cfg, variant, "fused", {}),
+            summary=service.summarize(rows, elapsed),
+            rows=rows,
+        )
         path = tmp_path / (variant + ".json")
         path.write_text(json.dumps(report))
-        paths.append(path)
-    assert service.compare(paths)["candidate"]["throughput_vs_native"] == 1
+        paths[variant] = path
+    return paths
+
+
+def test_compare_two_reports_by_label(reports, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["service", "--compare", str(reports["candidate"]), str(reports["native"])])
+    service.main()
+    comparison = json.loads(capsys.readouterr().out)
+    assert set(comparison) == {"native", "candidate"}
+    assert comparison["native"]["output_tokens_s"] == 200
+    assert comparison["candidate"]["throughput_vs_native"] == 2
+    assert comparison["candidate"]["different_outputs_vs_native"] == 0
+    assert comparison["candidate"]["ttft_ms"]["p99"] == 20
+
+
+def test_compare_detects_mismatched_workload_and_tokens(reports):
+    path = reports["candidate"]
+    report = json.loads(path.read_text())
     report["rows"][0]["output_sha256"] = "different"
-    paths[-1].write_text(json.dumps(report))
-    assert service.compare(paths)["candidate"]["different_outputs_vs_immediate"] == 1
-    report["workload"]["mtp"] = 3
-    paths[-1].write_text(json.dumps(report))
+    path.write_text(json.dumps(report))
+    assert service.compare(reports.values())["candidate"]["different_outputs_vs_native"] == 1
+    report["workload"]["requests"] = 2
+    path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="different workloads"):
-        service.compare(paths)
+        service.compare(reports.values())
+
+
+def test_compare_requires_a_matching_native_baseline(reports):
+    path = reports["native"]
+    with pytest.raises(ValueError, match="one native"):
+        service.compare([path, path])
+    report = json.loads(path.read_text())
+    report["expected_launch"]["config"]["use_replayssm"] = False
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="launch plan"):
+        service.compare(reports.values())
+
+
+def test_disabled_profile_cannot_be_measured_as_candidate(tmp_path, monkeypatch, capsys):
+    cfg = json.loads(service.DEFAULT_CONFIG.read_text())
+    cfg["use_replayssm"] = False
+    path = tmp_path / "disabled.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setattr(sys, "argv", ["service", "--config", str(path), "--variant", "candidate"])
+    with pytest.raises(SystemExit, match="2"):
+        service.main()
+    assert "measure it with --variant native" in capsys.readouterr().err

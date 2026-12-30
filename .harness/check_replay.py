@@ -19,8 +19,8 @@ def expected_plan(layout, pending, accepted, boundary, moved):
 
 def main():
     cases = 0
-    for heads, d in product((8, 12), (1, 3, 7)):
-        layout = GDNReplayLayout(heads, d, 128, 128, 4)
+    for (keys, heads), d in product(((4, 8), (4, 12), (8, 24)), (1, 3, 7)):
+        layout = GDNReplayLayout(heads, d, 128, 128, keys)
         if (layout.flush_threshold, layout.capacity, layout.query_len) != (d, 2 * d, d + 1):
             raise AssertionError(layout)
         for p, n, boundary, moved in product(range(d), range(1, d + 2), (False, True), (False, True)):

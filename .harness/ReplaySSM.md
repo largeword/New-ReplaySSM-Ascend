@@ -4,7 +4,7 @@
 
 ## 基线与参考代码
 
-以 `reference/replayssm-flush-buffer-ysm` 的提交 `190368cd3` 作为只读参考。插件面向原版 vLLM 0.34.0 和 `reference/vllm-ascend` 发布分支的提交 `8c12664c7`。分别启动新进程，对比 `--variant candidate`、`immediate` 和 `native`。操作步骤见[启动说明](../README.md#a3-serve)和[部署指南](../docs/serving.md)。
+以 `reference/replayssm-flush-buffer-ysm` 的提交 `190368cd3` 作为只读参考。插件面向原版 vLLM 0.34.0 和 `reference/vllm-ascend` 发布分支的提交 `8c12664c7`。使用默认配置分别启动新进程，对比 `--variant candidate` 的延迟写回与 `--variant native` 的原生 ReplaySSM。原生模式保留 `use_replayssm` 设置。该字段关闭或缺失时验证原生 vLLM 不带 `--use-replayssm`。操作步骤见[启动说明](../README.md#a3-serve)和[部署指南](../docs/serving.md)。
 
 验证插件隔离时，绕过本项目的启动器，按[原生 ReplaySSM 启动说明](../README.md#upstream-replayssm)使用上游命令。`tests/unit/test_original_replayssm.py` 在独立进程中检查插件自动发现、原生命令行解析、平台校验和缓存布局。
 
@@ -25,6 +25,8 @@
 设推测深度为 D，已接受但尚未写回的步数为 P，本轮接受的步数为 A（含目标词元）。验证时尚不知道 A，需要预留 P + D + 1 个位置。每页容量为 2D，因此 P ≤ D − 1。满足 P + A ≥ D、到达对齐边界或切换目标状态页时写回。活动请求即使没有接受任何草稿，也会接受目标词元。填充行和非活动行不提交。计划生成和任务压缩都在设备上完成。
 
 ## 验证与性能分析
+
+真机安装、启动、冒烟测试和性能测量直接使用昇腾环境自带的 Python。启动脚本优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `python3` 和 `python`。以下检查在本地开发环境中执行。
 
 ```bash
 uv run --locked python .harness/check_replay.py

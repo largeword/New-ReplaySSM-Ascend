@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 
-@pytest.mark.parametrize("variant", [None, "candidate", "immediate"])
+@pytest.mark.parametrize("variant", [None, "candidate", "native"])
 def test_original_replayssm_without_launcher(tmp_path, variant):
     from tests.unit.test_release import release_tree
 
@@ -64,18 +64,19 @@ def _probe_original_cli():
     parser = FlexibleArgumentParser()
     ServeSubcommand().subparser_init(parser.add_subparsers(dest="subparser"))
     profiles = [
-        ("Qwen/Qwen3.8-27B", "qwen3_5_text", 48),
-        ("Qwen/Qwen3.6-35B-A3B", "qwen3_5_moe_text", 32),
+        ("/mnt/share/weight/Qwen3.8-27B", "qwen3_5_text", 48, 2, "qwen3_5_mtp"),
+        ("Qwen/Qwen3.8-27B", "qwen3_5_text", 48, 4, "mtp"),
+        ("Qwen/Qwen3.6-35B-A3B", "qwen3_5_moe_text", 32, 4, "mtp"),
     ]
-    for (model, model_type, heads), depth, flag in product(profiles, (3, 7), ([], ["--use-replayssm"])):
+    for (model, model_type, heads, tp, method), depth, flag in product(profiles, (3, 7), ([], ["--use-replayssm"])):
         args = parser.parse_args(
             [
                 "serve",
                 model,
                 "--tensor-parallel-size",
-                "4",
+                str(tp),
                 "--speculative-config",
-                json.dumps({"method": "mtp", "num_speculative_tokens": depth}),
+                json.dumps({"method": method, "num_speculative_tokens": depth}),
                 "--dtype",
                 "bfloat16",
                 "--mamba-cache-dtype",
@@ -120,7 +121,7 @@ def _probe_original_cli():
         assert cfg.cache_config.use_kda_recoverssm is bool(flag)
         assert gdn._uses_gdn_recoverssm(cfg) is bool(flag)
         shapes = gdn.gdn_mamba_state_shape_from_config(cfg)
-        assert shapes[2:] == (((heads // 4, depth + 1, 257),) if flag else ())
+        assert shapes[2:] == (((heads // tp, depth + 1, 257),) if flag else ())
         assert gdn.gdn_mamba_state_dtype_from_config(cfg)[2:] == ((torch.float32,) if flag else ())
 
 

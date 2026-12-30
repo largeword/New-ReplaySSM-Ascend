@@ -11,6 +11,8 @@
   "mamba_ssm_cache_dtype": "float32",
   "enable_prefix_caching": true,
   "mamba_cache_mode": "align",
+  "use_replayssm": true,
+  "additional_config": {"replayssm_config": {"defer_flush": true}},
   "speculative_config": {"method": "mtp", "num_speculative_tokens": 7},
   "enforce_eager": false,
   "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},

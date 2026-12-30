@@ -120,7 +120,7 @@ def smoke(client, args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8989", help="fused or decode server base URL")
+    parser.add_argument("--url", default="http://127.0.0.1:1010", help="fused or decode server base URL")
     parser.add_argument("--prefill-url", help="prefill server base URL for a split check")
     parser.add_argument("--model", default="qwen3.8", help="served model name")
     parser.add_argument("--prompt-tokens", type=int, default=8193)

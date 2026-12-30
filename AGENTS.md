@@ -1,6 +1,6 @@
 # 昇腾 ReplaySSM 项目说明
 
-先阅读 [.harness/ReplaySSM.md](.harness/ReplaySSM.md)，了解参考版本、按请求写回规则和验证方法。将 `reference/` 目录保留为只读参考。使用项目级 uv 环境运行 Python，执行 `uv run --locked python .harness/check_replay.py` 检查缓冲区布局和写回规则。
+先阅读 [.harness/ReplaySSM.md](.harness/ReplaySSM.md)，了解参考版本、按请求写回规则和验证方法。将 `reference/` 目录保留为只读参考。本地开发使用项目级 uv 环境，执行 `uv run --locked python .harness/check_replay.py` 检查缓冲区布局和写回规则。真机安装、启动和验证直接使用昇腾环境自带的 Python，不依赖 uv。
 
 根据任务选择下方对应的 CannBot 工作流。若指令被截断，先阅读本文件内该工作流的 `cannbot` 起止标记之间的完整内容。模型性能分析使用 `model-infer-optimize`，现有 Triton 内核使用 `triton-op-generator`，TileLang 开发使用 `tilelang-op-orchestrator`，算子性能调优使用 `ops-perf-optimize`。Ascend-Harness 仅提供补充检查。
 

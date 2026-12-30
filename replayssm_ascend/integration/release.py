@@ -3,6 +3,7 @@
 
 ASCEND_COMMIT = "8c12664c734311932338b40358ce8237efa27ae3"
 DIGESTS = {
+    "ascend_config.py": "cf43b4faa88b44f1d168b16840e2665fbbc934a1721ab012e9a387feb3d87b88",
     "models/qwen_gdn_recoverssm.py": "e19eb2459257d89874e5110666a8cba4fb649ece48db764e90daba185236b22b",
     "patch/platform/patch_replayssm_config.py": "26050774aa5e49962ecd5f92b8337f5f104b3c928a5e8ed5637b0992f1d1181a",
     "models/qwen3_5_vl.py": "9f5ea36eb7a0d840c80f8c5800a3f384ef4680391cc5a41994365da608b57165",

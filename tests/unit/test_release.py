@@ -21,7 +21,7 @@ def release_tree(dest):
     if not (repo / ".git").exists():
         pytest.skip("requires reference/vllm-ascend for source compatibility checks")
     root = dest / "vllm_ascend"
-    for rel in plugin.DIGESTS:
+    for rel in (*plugin.DIGESTS, "config_utils.py"):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         content = subprocess.check_output(["git", "-C", repo, "show", f"{plugin.ASCEND_COMMIT}:vllm_ascend/{rel}"])
@@ -59,6 +59,37 @@ def setup_release(monkeypatch, tmp_path, name):
         del sys.modules[key]
 
 
+def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path):
+    """The real Ascend dataclass rejects extension keys without the launch hook."""
+    from pydantic import ValidationError
+
+    name = "vllm_ascend.ascend_config"
+    setup_release(monkeypatch, tmp_path, name)
+    hw = NS(
+        DeviceAdaptorFamily=NS(FP8_OPTIMIZED=1),
+        HardwareCapability=NS(NPUGRAPH_EX=0),
+        get_current_hardware_profile=lambda: NS(supports=lambda _: True, device_adaptor_family=0),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware_profile", hw)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.device_config", NS(is_950=lambda: False))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.kv_trace.kv_trace_config", NS(KVTraceConfig=dict))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.distributed.expert_transfer.expert_offload_config",
+        NS(validate_expert_offload_config=None),
+    )
+    cls = importlib.import_module(name).AscendConfig
+    settings = {"sparse_kv_offload_config": None, "replayssm_config": {"defer_flush": True}}
+    with pytest.raises(ValidationError, match="replayssm_config"):
+        cls(**settings)
+    plugin.register()
+    assert cls(**settings, enable_cpu_binding=False).enable_cpu_binding is False
+    with pytest.raises(ValidationError, match="unrelated_key"):
+        cls(**settings, unrelated_key=True)
+    with pytest.raises(ValueError, match="conflicts"):
+        cls(sparse_kv_offload_config=None, replayssm_config={"defer_flush": False})
+
+
 @pytest.mark.parametrize("already_imported", [True, False])
 def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
     """Load the real Ascend model descriptor and vLLM calculators, stubbing only hardware."""
@@ -72,10 +103,11 @@ def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
         importlib.import_module(name)
     plugin.register()
     mod = importlib.import_module(name)
-    for model, heads in [("qwen3_5_moe_text", 32), ("qwen3_5_text", 48)]:
+    for model, heads, tp in [("qwen3_5_moe_text", 32, 4), ("qwen3_5_text", 48, 4), ("qwen3_5_text", 48, 2)]:
         cfg = NS(
+            additional_config={"replayssm_config": {"defer_flush": True}},
             parallel_config=NS(
-                tensor_parallel_size=4,
+                tensor_parallel_size=tp,
                 pipeline_parallel_size=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
@@ -105,6 +137,8 @@ def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
         mod.validate_qwen_gdn_recoverssm(cfg)
         assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == validate_deferred(cfg).storage_shape
         assert mod.gdn_mamba_state_dtype_from_config(cfg) == (torch.bfloat16, torch.float32, torch.float32)
+        cfg.additional_config["replayssm_config"]["defer_flush"] = False
+        assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == (heads // tp, 8, 257)
         cfg.cache_config.use_replayssm = False
         assert len(mod.gdn_mamba_state_shape_from_config(cfg)) == 2
 

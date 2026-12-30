@@ -1,6 +1,6 @@
 # 在昇腾 A3 上部署 ReplaySSM
 
-从项目根目录执行下列命令。每次启动都会在前台运行一个兼容 OpenAI API 的 vLLM 服务。启动器和工作进程使用指定 Python 环境中的昇腾运行时和 ReplaySSM 插件，运行时无需读取 `reference/`。
+从项目根目录执行下列命令。启动器直接使用真机昇腾环境中的 Python，前台运行兼容 OpenAI API 的 vLLM 服务，无需安装 uv 或拉取 `reference/` 目录。默认在 0、1 号卡上启动 Qwen3.8-27B，服务地址为 `http://127.0.0.1:1010`。
 
 ## 预览启动配置
 
@@ -8,74 +8,100 @@
 
 ```bash
 bash scripts/install_serve.sh --plan
-bash scripts/install_serve.sh --config configs/qwen36_35b_a3b.json --variant immediate --mtp 3 --eager --plan
+bash scripts/install_serve.sh --config configs/qwen36_35b_a3b.json --variant native --mtp 3 --eager --plan
 ```
 
-默认读取 `configs/target.json`，其初始内容与 `configs/qwen38_27b.json` 相同。用 `--variant` 选择运行模式。
+默认读取 [configs/target.json](../configs/target.json)，初始内容与 [configs/qwen38_27b.json](../configs/qwen38_27b.json) 相同。文件中的两个开关决定默认运行模式。
 
-| 模式 | GDN 状态写回策略 |
-| --- | --- |
-| `candidate`（默认） | 启用 ReplaySSM。每个请求累计接受的步数达到推测深度时写回检查点，遇到对齐块边界或目标页切换时提前写回。 |
-| `immediate` | 启用 ReplaySSM，每轮写回检查点。 |
-| `native` | 使用原生 vLLM-Ascend，保留 MTP，关闭 ReplaySSM。 |
+| `use_replayssm` | `additional_config.replayssm_config.defer_flush` | 生效模式与写回行为 |
+| --- | --- | --- |
+| `true` | `true` | `candidate`（项目默认）。每个请求累计接受的步数达到推测深度时写回检查点，遇到对齐块边界或目标页切换时提前写回。 |
+| `true` | `false` 或省略 | `native`。向上游 vLLM 传入 `--use-replayssm`，由 vLLM-Ascend 初始化原有的 ReplaySSM。 |
+| `false` 或省略 | 任意值 | `native`。使用原生 vLLM-Ascend，保留 MTP，关闭 ReplaySSM。 |
 
-若要直接使用 vLLM-Ascend 原有的 ReplaySSM，请使用[上游启动命令](../README.md#upstream-replayssm)。`--variant native` 会关闭 ReplaySSM，`--variant immediate` 会启用本项目的每轮写回实现。
+启动器提供 `native` 和 `candidate` 两种模式。**`--variant native` 保留配置文件中的 `use_replayssm` 设置**，忽略延迟写回开关及命令行对该开关的覆盖。若要完全关闭 ReplaySSM，需在配置文件中将 `use_replayssm` 设为 `false` 或删除该字段。
 
-`candidate` 和 `immediate` 模式会向 vLLM 传入 `--use-replayssm`。启动器为所有工作进程设置 `REPLAYSSM_VARIANT`，并在 vLLM 初始化硬件平台前注册插件。固定版本的 vLLM-Ascend 无需在 `additional_config` 中添加 ReplaySSM 字段。`native` 模式会清除该环境变量并排除外部插件。
+未指定 `--variant native` 且 `use_replayssm=true` 时，可通过项目启动器的 `--additional-config` 临时覆盖文件中的 `replayssm_config`。只有两个开关都为 `true` 时才启用 `candidate`。任一开关关闭或缺失时，即使指定 `--variant candidate`，服务仍按 `native` 启动。
 
-各模式和角色分别使用独立的 vLLM 与 Triton 缓存目录。目录名取决于生效的配置、插件源码和运行时版本。启动失败时，脚本以非零状态码退出。
+使用项目默认配置时，下面前两条命令均预览上游 ReplaySSM，最后一条预览项目延迟写回。
+
+```bash
+bash scripts/install_serve.sh --additional-config '{"replayssm_config":{"defer_flush":false}}' --plan
+bash scripts/install_serve.sh --variant native --plan
+bash scripts/install_serve.sh --additional-config '{"replayssm_config":{"defer_flush":true}}' --plan
+```
+
+`native` 直接调用当前 Python 解释器的 `vllm.entrypoints.cli.main`。启动器设置 `ASCEND_RT_VISIBLE_DEVICES`，沿用上游的插件发现机制和缓存环境，不启用本项目的插件，也不向上游传入 `replayssm_config`。直接启动上游 ReplaySSM 的等价命令见 [README](../README.md#upstream-replayssm)。
+
+只有 `candidate` 启用本项目插件。启动器在 vLLM 初始化硬件平台前注册插件，传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`，为工作进程设置 `REPLAYSSM_VARIANT=candidate` 并按角色隔离 vLLM 与 Triton 缓存。
+
+默认稠密配置省略了 `host`、`dtype`、`mamba_cache_dtype` 和 `mamba_ssm_cache_dtype`。`native` 沿用 vLLM 的默认值，若在配置文件中显式指定则按文件传入。`candidate` 默认监听 `127.0.0.1`，显式传入项目所需的计算和缓存精度。可用 `--plan` 核对生效的 `variant`、`vllm_argv` 和 `env`。
+
+**启动前请确认访问范围。** 默认稠密配置启用 `trust_remote_code`，并将 `allowed_local_media_path` 设为 `/`，允许服务读取其进程有权访问的本地媒体文件。这两项设置在两种模式下均生效。请只加载可信模型，限制客户端访问，并核实实际监听地址。无需本地媒体时可删除该路径设置，或将其收窄到专用目录。
 
 ## 启动预填充和解码融合部署的服务
 
-先按 [A3 环境与插件安装说明](../README.md#a3-serve) 准备好推理环境。将 `REPLAYSSM_PYTHON` 设为该环境的 Python 解释器绝对路径，并替换示例中的模型路径。
+先按 [A3 环境与插件安装说明](../README.md#a3-serve) 准备好推理环境。安装插件与启动服务应使用同一解释器。默认权重目录为 `/mnt/share/weight/Qwen3.8-27B`，可用 `--model` 覆盖。
 
 ```bash
-export REPLAYSSM_PYTHON=/path/to/ascend-env/bin/python
-bash scripts/install_serve.sh --config configs/target.json --variant candidate --model /models/Qwen3.8-27B
+bash scripts/install_serve.sh
 ```
 
-脚本通过 `uv run --no-sync -- "$REPLAYSSM_PYTHON"` 调用指定解释器，保留该环境已安装的依赖。未设置此变量时，脚本会在项目本地环境中执行 `uv run --no-sync`。项目默认的 CPU 环境可用于预览和测试，启动服务需要昇腾运行时。
+脚本直接执行 `python3 -m replayssm_ascend.serve`，找不到 `python3` 时使用 `python`。如需指定解释器，在启动前执行 `export REPLAYSSM_PYTHON=/path/to/ascend-env/bin/python`。显式指定的解释器不可用时，脚本会报错退出。
 
 等引擎就绪后，在另一个终端检查健康状态并发送请求。
 
 ```bash
-curl -fsS http://127.0.0.1:8989/health
-curl -fsS http://127.0.0.1:8989/v1/completions -H 'Content-Type: application/json' \
+curl -fsS http://127.0.0.1:1010/health
+curl -fsS http://127.0.0.1:1010/v1/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8","prompt":"17 乘以 23 等于多少？","max_tokens":32,"temperature":0}'
 ```
 
-如需复用设备或端口，先在服务终端按 Ctrl+C 停止当前进程。进行对照测试时，保持其余配置一致，分别用 `--variant native` 和 `--variant immediate` 启动新进程。
+如需复用设备或端口，先在服务终端按 Ctrl+C 停止当前进程。进行对照测试时，使用同一份两个开关都已开启的配置，分别用 `--variant native` 和 `--variant candidate` 启动新进程。
 
 ## 修改服务配置
 
+| 融合部署配置 | Qwen3.8-27B（默认） | Qwen3.6-35B-A3B（MoE） |
+| --- | --- | --- |
+| 配置文件 | `configs/target.json` | `configs/qwen36_35b_a3b.json` |
+| 服务别名、端口 | `qwen3.8`，1010 | `qwen3.6`，8989 |
+| 设备与并行度 | 0、1 号卡，TP2、DP1 | 0–3 号卡，TP4、DP1 |
+| 上下文长度上限 | 133,120 | 32,768 |
+| 最大序列数 | 64 | 32 |
+| 每批词元上限 | 2,048 | 8,192 |
+| 显存使用比例 | 0.92 | 0.9 |
+| MTP 方法与深度 | `qwen3_5_mtp`，7 | `mtp`，7 |
+
 - `model` 应指向带有 MTP 权重的本地模型目录或模型 ID。启动参数 `--model` 只覆盖这一项。客户端请求中的 `model` 应填写 `served_model_name` 指定的服务别名。
-- `devices` 应列出 TP × DP 个互不重复的物理 NPU 编号。启动器将其写入 `ASCEND_RT_VISIBLE_DEVICES`。默认 TP 为 4，DP 为 1。GDN 的键头数和值头数都必须能被 TP 整除。流水线并行度、预填充上下文并行度和解码上下文并行度均设为 1。
-- 三种模式均使用 BF16 激活和卷积状态、FP32 SSM 检查点。默认每轮生成 7 个 MTP 草稿词元。可通过 `--mtp 3` 或 `--mtp 7` 临时覆盖 `speculative_config.num_speculative_tokens`。
+- `devices` 应列出 TP × DP 个互不重复的物理 NPU 编号。启动器将其写入 `ASCEND_RT_VISIBLE_DEVICES`。GDN 的键头数和值头数都必须能被 TP 整除。
+- 项目插件使用 BF16 激活和卷积状态、FP32 SSM 检查点。可通过 `--mtp 3` 或 `--mtp 7` 临时覆盖 `speculative_config.num_speculative_tokens`。
 - 开启前缀缓存时使用 `enable_prefix_caching=true` 和 `mamba_cache_mode="align"`，关闭时分别使用 `false` 和 `"none"`。vLLM 0.34 根据前缀缓存开关确定 Mamba 缓存模式。每个对齐块至少要容纳全部草稿词元和一个目标词元。
-- 默认使用 `FULL_DECODE_ONLY`。若要关闭图捕获，传入 `--eager` 或设置 `enforce_eager=true`。默认上下文长度上限为 32,768 个词元，最多同时处理 32 条序列，每批次最多处理 8,192 个词元。可根据可用显存调整这些上限和 `gpu_memory_utilization`。
+- 默认使用 `FULL_DECODE_ONLY`。稠密模型启用异步调度，并在 `compilation_config.cudagraph_capture_sizes` 中显式列出图捕获规模。若要关闭图捕获，传入 `--eager` 或设置 `enforce_eager=true`。
 
 <a id="split-pd"></a>
 
 ## 在单机上分离预填充和解码
 
-先在昇腾环境中配置 Mooncake 传输组件，并停止占用预填充设备的融合部署服务。在两个终端中分别设置相同的 `REPLAYSSM_PYTHON`，确保两端使用相同的模型权重、运行模式和配置文件。
+先在昇腾环境中配置 Mooncake 传输组件，并停止占用预填充设备的融合部署服务。两个终端应使用相同的 Python 环境、模型权重、运行模式和配置文件。
 
 在第一个终端启动预填充服务（Prefill）。
 
 ```bash
-bash scripts/install_serve.sh --role prefill --variant candidate --model /models/Qwen3.8-27B
+bash scripts/install_serve.sh --role prefill
 ```
 
 在第二个终端启动解码服务（Decode）。
 
 ```bash
-bash scripts/install_serve.sh --role decode --variant candidate --model /models/Qwen3.8-27B
+bash scripts/install_serve.sh --role decode
 ```
 
-| 角色 | 物理 NPU 编号 | HTTP 端口 | Mooncake 端口（TP4、DP1） |
-| --- | --- | --- | --- |
-| 预填充端（生产者） | 0–3 | 8990 | 36000–36004 |
-| 解码端（消费者） | 4–7 | 8991 | 37000–37004 |
+| 配置 | 角色 | 物理 NPU 编号 | HTTP 端口 | Mooncake 端口 |
+| --- | --- | --- | --- | --- |
+| 稠密模型 TP2、DP1 | 预填充端（生产者） | 0、1 | 8990 | 36000–36002 |
+| 稠密模型 TP2、DP1 | 解码端（消费者） | 2、3 | 8991 | 37000–37002 |
+| MoE 模型 TP4、DP1 | 预填充端（生产者） | 0–3 | 8990 | 36000–36004 |
+| MoE 模型 TP4、DP1 | 解码端（消费者） | 4–7 | 8991 | 37000–37004 |
 
 `mooncake.prefill` 和 `mooncake.decode` 分别覆盖融合部署的设备与端口，两端共用 TP、DP、MTP 深度和缓存设置。从各自的 `kv_port` 开始，为 TP × DP 个工作进程预留握手端口，再为 DP 个调度器预留端口。两组端口和 HTTP 端口不能重叠。`MooncakeConnectorV2` 使用拉取模式，设置 `use_layerwise=false`。
 
@@ -85,20 +111,20 @@ bash scripts/install_serve.sh --role decode --variant candidate --model /models/
 
 ## 验证运行中的服务
 
-在项目的 CPU 环境中运行冒烟测试。测试前暂停其他请求，避免进程级计数器受到干扰。下面默认使用服务别名 `qwen3.8`，测试 MoE 模型时加上 `--model qwen3.6`。
+在另一个终端使用装有 `requests` 和 `prometheus-client` 的 Python 运行冒烟测试。以下命令默认使用 `python3`，也可沿用安装时设置的 `REPLAYSSM_PYTHON`。测试前暂停其他请求，避免进程级计数器受到干扰。下面默认使用服务别名 `qwen3.8`，测试 MoE 模型时加上 `--model qwen3.6`。
 
-融合部署使用以下命令。
+稠密模型融合部署使用以下命令。测试 MoE 融合部署时改用 `--url http://127.0.0.1:8989 --model qwen3.6`。
 
 ```bash
-uv run --locked python tests/e2e/smoke.py --url http://127.0.0.1:8989
+"${REPLAYSSM_PYTHON:-python3}" tests/e2e/smoke.py --url http://127.0.0.1:1010
 ```
 
 分离部署使用以下命令。
 
 ```bash
-uv run --locked python tests/e2e/smoke.py --prefill-url http://127.0.0.1:8990 --url http://127.0.0.1:8991
+"${REPLAYSSM_PYTHON:-python3}" tests/e2e/smoke.py --prefill-url http://127.0.0.1:8990 --url http://127.0.0.1:8991
 ```
 
-客户端会检查服务是否就绪、模型别名是否匹配，并用 8,193 个词元的合成提示词跨过默认的 8,192 词元批次边界。它会比较首次请求与重复前缀请求在贪心解码下输出的 16 个词元 ID。两种部署都要求推测草稿计数器增长。若上下文较短，可调整 `--prompt-tokens` 和 `--max-tokens`。
+客户端会检查服务是否就绪、模型别名是否匹配。默认合成提示词有 8,193 个词元，超过两套配置的单批词元上限。它会比较首次请求与重复前缀请求在贪心解码下输出的 16 个词元 ID。两种部署都要求推测草稿计数器增长。若上下文较短，可调整 `--prompt-tokens` 和 `--max-tokens`。
 
 分离部署还会检查预填充端返回的块元数据，并确认它为解码端留出了最后一个提示词元。在发送任何本地对照请求之前，解码端的 `vllm:external_prefix_cache_hits_total` 和 `vllm:spec_decode_num_drafts_total` 都必须增长。随后客户端更换 `cache_salt`，让解码端在本地重新执行预填充，并逐个比较本地和远端生成的词元 ID。测试通过时输出 JSON，失败时以非零状态码退出。

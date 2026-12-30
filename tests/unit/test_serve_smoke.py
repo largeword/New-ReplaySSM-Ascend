@@ -72,7 +72,7 @@ def test_fused_retries_readiness_and_checks_repeated_tokens(client):
     with pytest.raises(RuntimeError, match="repeat token IDs"):
         smoke.main(["--model", "qwen3.6", "--max-tokens", "2"])
     assert [call.args[0] for call in client.get.call_args_list] == [
-        f"http://127.0.0.1:8989/{path}" for path in ("health", "health", "v1/models", "metrics", "metrics")
+        f"http://127.0.0.1:1010/{path}" for path in ("health", "health", "v1/models", "metrics", "metrics")
     ]
 
 

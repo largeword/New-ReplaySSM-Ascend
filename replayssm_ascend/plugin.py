@@ -17,6 +17,7 @@ from .integration.release import ASCEND_COMMIT, DIGESTS
 # Apply callbacks only after the native module has installed its own patches.
 # The alias callbacks also handle engine-core processes that loaded Ascend first.
 _HOOKS = {
+    "vllm_ascend.ascend_config": "integration.hooks.install_ascend_config",
     "vllm_ascend.models.qwen_gdn_recoverssm": "integration.model.install_descriptors",
     "vllm_ascend.patch.platform.patch_replayssm_config": "integration.hooks.refresh_validator",
     "vllm_ascend.models.qwen3_5_vl": "integration.hooks.refresh_model_alias",
@@ -90,7 +91,7 @@ def register():
             return
         if variant == "native":
             return
-        if variant not in ("immediate", "candidate"):
+        if variant != "candidate":
             raise ValueError(f"Unknown ReplaySSM variant {variant!r}")
         root = _preflight()
         finder = _Finder(root)

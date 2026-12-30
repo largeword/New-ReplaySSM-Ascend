@@ -44,11 +44,16 @@ def test_opt_in_registration(monkeypatch, tmp_path):
     assert not model.use_gdn_deferred_flush(config())
     preflight.assert_not_called()
     monkeypatch.setenv("_REPLAYSSM_ASCEND_LAUNCH", "1")
+    monkeypatch.setenv("REPLAYSSM_VARIANT", "native")
+    plugin.register()
+    preflight.assert_not_called()
+    assert plugin._active is None
+    monkeypatch.setenv("REPLAYSSM_VARIANT", "candidate")
     plugin.register()
     plugin.register()
     preflight.assert_called_once()
     assert isinstance(sys.meta_path[0], plugin._Finder)
-    monkeypatch.setenv("REPLAYSSM_VARIANT", "immediate")
+    monkeypatch.setenv("REPLAYSSM_VARIANT", "native")
     with pytest.raises(RuntimeError, match="fresh service"):
         plugin.register()
 

@@ -4,6 +4,7 @@
 from functools import wraps
 
 from replayssm_ascend import _launched_variant
+from replayssm_ascend.config import defer_flush_enabled
 from replayssm_ascend.layout import GDNReplayLayout
 
 
@@ -12,7 +13,10 @@ def use_gdn_deferred_flush(config):
         return False
     from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
 
-    return _uses_gdn_recoverssm(config)
+    if not _uses_gdn_recoverssm(config):
+        return False
+    replay = (config.additional_config or {}).get("replayssm_config")
+    return replay is not None and defer_flush_enabled(replay)
 
 
 def gdn_replay_layout_from_config(config):

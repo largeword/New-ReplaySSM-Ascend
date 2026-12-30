@@ -20,7 +20,7 @@ def ints(values):
     return torch.tensor(values, dtype=torch.int32)
 
 
-def bind(monkeypatch, *, d, hk, hv, key, value, layers=1, deferred=True, channel_first=False, max_num_reqs=8):
+def bind(monkeypatch, *, d, hk, hv, key, value, tp=4, layers=1, deferred=True, channel_first=False, max_num_reqs=8):
     """Use real CPU cache addresses. Patch only the vLLM deployment layout selector."""
     monkeypatch.setattr(recoverssm_gdn, "is_conv_state_dim_first", lambda: channel_first)
     channels = 2 * hk * key + hv * value
@@ -41,7 +41,7 @@ def bind(monkeypatch, *, d, hk, hv, key, value, layers=1, deferred=True, channel
         else:
             raw = torch.full((5, hv, d + 1, value + key + 1), torch.nan)
         bound.append(
-            SimpleNamespace(kv_cache=(conv, state, raw), num_k_heads=hk * 4, tp_size=4, _gdn_replay_layout=layout)
+            SimpleNamespace(kv_cache=(conv, state, raw), num_k_heads=hk * tp, tp_size=tp, _gdn_replay_layout=layout)
         )
     return recoverssm_gdn.GDNRecoverSSMCommitContext.create(bound, spec_query_len=d + 1, max_num_reqs=max_num_reqs)
 
@@ -64,11 +64,14 @@ def verify(cache, inputs, starts, indices, query):
     return out
 
 
-@pytest.mark.parametrize("hv", [8, 12], ids=["qwen36-moe-tp4", "qwen38-dense-tp4"])
+@pytest.mark.parametrize(
+    ("tp", "hv"), [(4, 8), (4, 12), (2, 24)], ids=["qwen36-moe-tp4", "qwen38-dense-tp4", "qwen38-dense-tp2"]
+)
 @pytest.mark.parametrize("d", [3, 7])
-def test_deferred_rounds(monkeypatch, record_property, hv, d):
+def test_deferred_rounds(monkeypatch, record_property, tp, hv, d):
     """Request 1 fills all 2D slots. Request 2 flushes in different rounds."""
-    context = bind(monkeypatch, d=d, hk=4, hv=hv, key=128, value=128)
+    hk = 16 // tp
+    context = bind(monkeypatch, d=d, hk=hk, hv=hv, key=128, value=128, tp=tp)
     (cache,) = context.layer_caches
     state, records, keys, pending = cache.checkpoint, cache.replay, cache.replay_keys, cache.pending_lens
     query = d + 1
@@ -76,7 +79,7 @@ def test_deferred_rounds(monkeypatch, record_property, hv, d):
     golden = state.double()
     counts = [0, 0]
     for step, accepted in enumerate(((1, d), (d - 2, 1), (query, d - 1))):
-        inputs = model_inputs("cpu", 2 * query + 1, 4, hv, 128, 128)
+        inputs = model_inputs("cpu", 2 * query + 1, hk, hv, 128, 128)
         expected, histories, packed = cpu_reference(inputs, golden, starts.tolist(), indices.tolist())
         before = state.clone()
         before_headers = pending.clone()
@@ -90,7 +93,7 @@ def test_deferred_rounds(monkeypatch, record_property, hv, d):
             packed_actual = torch.cat(
                 (
                     records[page, :, span, :-1],
-                    keys[page, :, span].repeat_interleave(hv // 4, dim=0),
+                    keys[page, :, span].repeat_interleave(hv // hk, dim=0),
                     records[page, :, span, -1:],
                 ),
                 dim=-1,

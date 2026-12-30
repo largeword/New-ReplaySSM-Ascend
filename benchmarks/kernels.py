@@ -1,4 +1,4 @@
-"""Compare one TP4 GDN layer in eager decode with identical, preloaded inputs.
+"""Compare one local GDN shard in eager decode with identical, preloaded inputs.
 
 Run from the checkout with python -m benchmarks.kernels. CPU mode checks
 numerical agreement and accounting only. The benchmark excludes sampling,
@@ -20,6 +20,7 @@ def _options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu-check", action="store_true", help="Tiny shapes under the Triton interpreter, no timing")
     parser.add_argument("--model", choices=("qwen38_27b", "qwen36_35b_a3b"), default="qwen38_27b")
+    parser.add_argument("--tp", type=int, choices=(2, 4), help="NPU shard geometry, defaults to the model profile")
     parser.add_argument("--mtp", type=int, choices=(1, 3, 7), default=7)
     parser.add_argument("--trace", choices=("mixed", "short", "full"), default="mixed")
     parser.add_argument(
@@ -36,6 +37,8 @@ def _options():
     parser.add_argument("--device", type=int, default=0, help="Visible logical NPU index")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.tp is None:
+        args.tp = 2 if args.model == "qwen38_27b" else 4
     if args.batch is None:
         args.batch = 2 if args.cpu_check else 16
     if args.steps is None:
@@ -137,7 +140,7 @@ def benchmark(args):
 
     g = torch.Generator(device="cpu").manual_seed(args.seed)
     batch, q = args.batch, args.mtp + 1
-    hk, width = (1, 16) if args.cpu_check else (4, 128)
+    hk, width = (1, 16) if args.cpu_check else (16 // args.tp, 128)
     hv = hk * (3 if args.model == "qwen38_27b" else 2)
     channels = (2 * hk + hv) * width
     layout = GDNReplayLayout(hv, args.mtp, width, width, hk)
@@ -170,14 +173,14 @@ def benchmark(args):
         qkv = x.split((hk * width, hk * width, hv * width), dim=-1)
         inputs.append((a_log, gates[0], gates[1], bias, *(t.unflatten(-1, (-1, width)) for t in qkv)))
 
-    def variant(mode):
-        deferred = mode != "immediate"
+    def run_kernel(mode):
+        deferred = mode != "per-round"
         shape = layout.storage_shape if deferred else (hv, q, 2 * width + 1)
         replay = torch.zeros((batch + 1, *shape), device=device, dtype=torch.float32)
         layer = SimpleNamespace(
             kv_cache=(conv.clone(), initial.clone(), replay),
-            num_k_heads=hk * 4,
-            tp_size=4,
+            num_k_heads=hk * args.tp,
+            tp_size=args.tp,
             _gdn_replay_layout=layout if deferred else None,
         )
         cls = DenseCommit if mode == "candidate-dense" else GDNRecoverSSMCommitContext
@@ -262,8 +265,8 @@ def benchmark(args):
 
     results = {}
     reference = None
-    for mode in ("immediate", "candidate-compact", "candidate-dense"):
-        results[mode], observed = variant(mode)
+    for mode in ("per-round", "candidate-compact", "candidate-dense"):
+        results[mode], observed = run_kernel(mode)
         if reference is None:
             reference = observed
         else:
@@ -274,6 +277,7 @@ def benchmark(args):
         "torch": torch.__version__,
         "triton": triton.__version__,
         "model": args.model,
+        "tensor_parallel_size": None if args.cpu_check else args.tp,
         "local_key_heads": hk,
         "local_value_heads": hv,
         "width": width,

@@ -12,6 +12,8 @@ from pathlib import Path
 TARGET = "Ascend910_9391"
 CASES = {
     "smoke": (1, 2, 32, 3),
+    "dense7-tp2": (8, 24, 128, 7),
+    "dense3-tp2": (8, 24, 128, 3),
     "dense7": (4, 12, 128, 7),
     "moe7": (4, 8, 128, 7),
     "dense3": (4, 12, 128, 3),
@@ -79,7 +81,18 @@ def main():
         def get_current_target(self):
             return replace(super().get_current_target(), arch=TARGET)
 
-    triton.runtime.driver.set_active(A3CompilerDriver())
+    driver = A3CompilerDriver()
+    reported_cores = driver.utils.get_device_core()
+    # dav_2201 reports B4's core count to torch-npu even when the loaded
+    # simulator has A3 geometry. Triton's launcher otherwise drops blocks
+    # 40..47 of every 48-block step in A3-compiled kernels.
+    if reported == "Ascend910B4":
+        model = json.loads((Path(os.environ["CAMODEL_CONFIG_PATH"]) / "config_stars.json").read_text())["model_top"]
+        simulator_cores = (model["num_aic"], model["num_aiv"])
+        if simulator_cores != (24, 48):
+            raise RuntimeError(f"Unexpected A3 simulator geometry: {simulator_cores}")
+        driver.utils.get_device_core = lambda: simulator_cores
+    triton.runtime.driver.set_active(driver)
     cores, ub = init_device_properties_triton()
     spec = CASES[args.case]
     result = {
@@ -87,6 +100,7 @@ def main():
         "hk_hv_dim_d": spec,
         "runtime": str(runtime),
         "reported_soc": reported,
+        "reported_vector_cores": reported_cores[1],
         "compile_target": TARGET,
         "vector_cores": cores,
         "ub_bytes": ub,

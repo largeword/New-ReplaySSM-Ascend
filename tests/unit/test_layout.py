@@ -15,7 +15,7 @@ from replayssm_ascend.layout import GDNReplayLayout
         pytest.param(24, 1675264, 2048, 230944, 2097152, 190944, id="qwen27b-tp2"),
     ],
 )
-def test_compact_gqa_records_fit_immediate_replay_page(
+def test_compact_gqa_records_fit_upstream_replay_page(
     num_value_heads, state_bytes, kv_token_bytes, component_bytes, expected_page_bytes, expected_padding
 ):
     layout = GDNReplayLayout(num_value_heads, 7, 128, 128, 8)
@@ -25,9 +25,9 @@ def test_compact_gqa_records_fit_immediate_replay_page(
     assert layout.storage_shape == (component_bytes // 4,)
     kernel_page_bytes = 128 * kv_token_bytes
     page_bytes = ((state_bytes + component_bytes + kernel_page_bytes - 1) // kernel_page_bytes) * kernel_page_bytes
-    immediate_bytes = num_value_heads * layout.query_len * 257 * 4
-    immediate_page = ((state_bytes + immediate_bytes + kernel_page_bytes - 1) // kernel_page_bytes) * kernel_page_bytes
-    assert page_bytes == immediate_page == expected_page_bytes
+    upstream_bytes = num_value_heads * layout.query_len * 257 * 4
+    upstream_page = ((state_bytes + upstream_bytes + kernel_page_bytes - 1) // kernel_page_bytes) * kernel_page_bytes
+    assert page_bytes == upstream_page == expected_page_bytes
     assert page_bytes - state_bytes - component_bytes == expected_padding
 
 
@@ -105,16 +105,20 @@ def test_unpack_rejects_wrong_storage_without_touching_memory():
 
 
 @pytest.mark.parametrize(
-    "hv,component_bytes,page_bytes",
-    [pytest.param(8, 86560, 655360, id="qwen36-35b-tp4"), pytest.param(12, 115488, 1048576, id="qwen38-27b-tp4")],
+    "hk,hv,component_bytes,page_bytes",
+    [
+        pytest.param(4, 8, 86560, 655360, id="qwen36-35b-tp4"),
+        pytest.param(4, 12, 115488, 1048576, id="qwen38-27b-tp4"),
+        pytest.param(8, 24, 230944, 2097152, id="qwen38-27b-tp2"),
+    ],
 )
-def test_tp4_mtp7_page_size(hv, component_bytes, page_bytes):
-    layout = GDNReplayLayout(hv, 7, 128, 128, 4)
+def test_mtp7_page_size(hk, hv, component_bytes, page_bytes):
+    layout = GDNReplayLayout(hv, 7, 128, 128, hk)
     assert layout.storage_elements * 4 == component_bytes
     assert layout.keys_offset_elements * 4 % 32 == 0
     # BF16 convolution for a width-four kernel, plus FP32 matrix checkpoint.
-    conv_bytes = 2 * (7 + 3) * (2 * 4 + hv) * 128
+    conv_bytes = 2 * (7 + 3) * (2 * hk + hv) * 128
     state_bytes = conv_bytes + hv * 128 * 128 * 4
-    chunk_bytes = 128 * (512 if hv == 8 else 1024)
+    chunk_bytes = 128 * (512 if hv == 8 else 1024) * (hk // 4)
     required = state_bytes + component_bytes
     assert (required + chunk_bytes - 1) // chunk_bytes * chunk_bytes == page_bytes

@@ -1,27 +1,42 @@
 {
-  "model": "Qwen/Qwen3.8-27B",
+  "model": "/mnt/share/weight/Qwen3.8-27B",
+  "api_server_count": 1,
   "served_model_name": "qwen3.8",
-  "host": "127.0.0.1",
-  "port": 8989,
-  "devices": [0, 1, 2, 3],
-  "tensor_parallel_size": 4,
+  "port": 1010,
+  "devices": [0, 1],
+  "tensor_parallel_size": 2,
   "data_parallel_size": 1,
-  "dtype": "bfloat16",
-  "mamba_cache_dtype": "bfloat16",
-  "mamba_ssm_cache_dtype": "float32",
   "enable_prefix_caching": true,
   "mamba_cache_mode": "align",
-  "speculative_config": {"method": "mtp", "num_speculative_tokens": 7},
+  "use_replayssm": true,
+  "additional_config": {"replayssm_config": {"defer_flush": true}},
+  "disable_hybrid_kv_cache_manager": false,
+  "max_num_seqs": 64,
+  "seed": 1024,
+  "max_model_len": 133120,
+  "async_scheduling": true,
+  "max_num_batched_tokens": 2048,
+  "trust_remote_code": true,
+  "allowed_local_media_path": "/",
+  "speculative_config": {"method": "qwen3_5_mtp", "num_speculative_tokens": 7},
+  "mm_processor_cache_gb": 0,
+  "mm_encoder_tp_mode": "data",
+  "distributed_executor_backend": "mp",
   "enforce_eager": false,
-  "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
-  "max_model_len": 32768,
-  "max_num_seqs": 32,
-  "max_num_batched_tokens": 8192,
-  "gpu_memory_utilization": 0.9,
+  "compilation_config": {
+    "cudagraph_capture_sizes": [
+      1, 4, 8, 12, 16, 24, 32, 48, 56, 64, 72, 84, 96, 108, 112, 128, 160, 172,
+      196, 200, 212, 232, 272, 288, 312, 328, 344, 360, 384, 400, 416, 432, 448, 480, 512
+    ],
+    "cudagraph_mode": "FULL_DECODE_ONLY"
+  },
+  "reasoning_parser": "qwen3",
+  "all2all_backend": "allgather_reducescatter",
+  "gpu_memory_utilization": 0.92,
   "mooncake": {
     "kv_connector": "MooncakeConnectorV2",
     "kv_connector_extra_config": {"use_layerwise": false},
-    "prefill": {"devices": [0, 1, 2, 3], "port": 8990, "kv_port": 36000},
-    "decode": {"devices": [4, 5, 6, 7], "port": 8991, "kv_port": 37000}
+    "prefill": {"devices": [0, 1], "port": 8990, "kv_port": 36000},
+    "decode": {"devices": [2, 3], "port": 8991, "kv_port": 37000}
   }
 }

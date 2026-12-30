@@ -73,28 +73,31 @@ def summarize(rows, elapsed):
 
 def compare(files):
     runs = [json.loads(p.read_text()) for p in files]
-    if len(runs) != 3 or {r["variant"] for r in runs} != set(VARIANTS):
-        raise ValueError("Supply native, immediate and candidate results")
-    if any(r["workload"] != runs[0]["workload"] for r in runs):
+    by_variant = {r["variant"]: r for r in runs}
+    if len(runs) != 2 or set(by_variant) != set(VARIANTS):
+        raise ValueError("Supply one native result and one candidate result")
+    native, candidate = by_variant["native"], by_variant["candidate"]
+    if native["workload"] != candidate["workload"]:
         raise ValueError("Runs have different workloads or server settings")
-    comparisons = {}
+    # Older native reports forced ReplaySSM off even when the input profile enabled it.
     for run in runs:
-        result = dict(run["summary"])
-        for control in runs:
-            name = control["variant"]
-            if name == "candidate":
-                continue
-            result[f"throughput_vs_{name}"] = run["summary"]["output_tokens_s"] / control["summary"]["output_tokens_s"]
-            result[f"different_outputs_vs_{name}"] = sum(
-                x["output_sha256"] != y["output_sha256"] for x, y in zip(run["rows"], control["rows"], strict=True)
-            )
-        comparisons[run["variant"]] = result
-    return comparisons
+        launch = run.get("expected_launch")
+        if launch is not None and (
+            launch["variant"] != run["variant"]
+            or launch["config"].get("use_replayssm") is not True
+        ):
+            raise ValueError("Report label or ReplaySSM setting does not match the launch plan")
+    result = dict(candidate["summary"])
+    result["throughput_vs_native"] = result["output_tokens_s"] / native["summary"]["output_tokens_s"]
+    result["different_outputs_vs_native"] = sum(
+        x["output_sha256"] != y["output_sha256"] for x, y in zip(candidate["rows"], native["rows"], strict=True)
+    )
+    return {"native": native["summary"], "candidate": result}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compare", type=Path, nargs=3)
+    parser.add_argument("--compare", type=Path, nargs=2, metavar=("NATIVE", "CANDIDATE"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--variant", choices=VARIANTS)
     parser.add_argument("--model", help="same checkpoint override used at launch")
@@ -118,6 +121,9 @@ def main():
         parser.error("--prefill-url requires --split")
     role = "decode" if args.split else "fused"
     cfg = load_config(args.config, role=role, model=args.model, mtp=args.mtp, eager=args.eager)
+    launch = service_plan(cfg, args.variant, role, {})
+    if launch["variant"] != args.variant:
+        parser.error(f"this profile resolves to {launch['variant']}, measure it with --variant {launch['variant']}")
     if args.prompt_tokens + args.output_tokens > cfg["max_model_len"]:
         parser.error("prompt and output exceed model context length")
     endpoint = args.url or f"http://127.0.0.1:{cfg['port']}"
@@ -161,7 +167,7 @@ def main():
         else:
             raise RuntimeError("Expected speculative decoding or split-PD counters did not advance")
     result = {
-        "variant": args.variant,
+        "variant": launch["variant"],
         "workload": dict(
             config=cfg,
             role=role,
@@ -171,7 +177,7 @@ def main():
             prompt=args.prompt_tokens,
             output=args.output_tokens,
         ),
-        "expected_launch": service_plan(cfg, args.variant, role, {}),
+        "expected_launch": launch,
         "counter_delta": {k: after[k] - before[k] for k in before},
         "summary": summarize(rows, elapsed),
         "elapsed_seconds": elapsed,

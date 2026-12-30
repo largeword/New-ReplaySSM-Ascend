@@ -4,10 +4,28 @@
 import logging
 from functools import wraps
 
+from .. import _launched_variant
+from ..config import defer_flush_enabled
 from ..layout import GDNReplayLayout
 from .model import bind_layer
 
 log = logging.getLogger("replayssm_ascend")
+
+
+def install_ascend_config(module):
+    # Ascend 0.34 forwards additional_config to a strict Pydantic dataclass.
+    # Consume only our keyword, leaving VllmConfig intact for worker cache planning.
+    original = module.AscendConfig.__init__
+
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        if "replayssm_config" in kwargs:
+            enabled = defer_flush_enabled(kwargs.pop("replayssm_config"))
+            if enabled != (_launched_variant() == "candidate"):
+                raise ValueError("replayssm_config.defer_flush conflicts with the launched ReplaySSM variant")
+        original(self, *args, **kwargs)
+
+    module.AscendConfig.__init__ = init
 
 
 def refresh_model_alias(module):
