@@ -1,0 +1,192 @@
+"""Exercise the plugin against the pinned Ascend sources without an NPU runtime."""
+
+import ast
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from replayssm_ascend import plugin
+from replayssm_ascend.integration.model import validate_deferred
+
+
+def release_tree(dest):
+    repo = Path(__file__).resolve().parents[2] / "reference/vllm-ascend"
+    if not (repo / ".git").exists():
+        pytest.skip("requires reference/vllm-ascend for source compatibility checks")
+    root = dest / "vllm_ascend"
+    for rel in plugin.DIGESTS:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = subprocess.check_output(["git", "-C", repo, "show", f"{plugin.ASCEND_COMMIT}:vllm_ascend/{rel}"])
+        path.write_bytes(content)
+    (root / "__init__.py").touch()
+    return root
+
+
+def test_release_surface_and_drift(tmp_path):
+    root = release_tree(tmp_path)
+    plugin.verify_release(root)
+    for key in plugin._HOOKS:
+        assert "/".join(key.split(".")[1:]) + ".py" in plugin.DIGESTS
+    pinned = ast.parse((root / "attention/gdn.py").read_text())
+    names = {n.name for n in pinned.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    names.update(a.asname or a.name for n in pinned.body if isinstance(n, ast.ImportFrom) for a in n.names)
+    local = ast.parse((Path(plugin.__file__).parent / "attention/gdn.py").read_text())
+    for node in local.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "vllm_ascend.attention.gdn":
+            assert {a.name for a in node.names} <= names
+    (root / "attention/gdn.py").write_text("# wrong version")
+    with pytest.raises(RuntimeError, match="Incompatible Ascend module"):
+        plugin.verify_release(root)
+
+
+def setup_release(monkeypatch, tmp_path, name):
+    release_tree(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(plugin, "_active", None)
+    monkeypatch.setenv("_REPLAYSSM_ASCEND_LAUNCH", "1")
+    monkeypatch.setenv("REPLAYSSM_VARIANT", "candidate")
+    for key in ["vllm_ascend", name.rpartition(".")[0], name]:
+        monkeypatch.setitem(sys.modules, key, None)
+        del sys.modules[key]
+
+
+@pytest.mark.parametrize("already_imported", [True, False])
+def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
+    """Load the real Ascend model descriptor and vLLM calculators, stubbing only hardware."""
+    name = "vllm_ascend.models.qwen_gdn_recoverssm"
+    setup_release(monkeypatch, tmp_path, name)
+    hw = ModuleType("vllm_ascend.device.hardware_profile")
+    hw.HardwareCapability = NS(GDN_COMPATIBILITY=0)
+    hw.get_current_hardware_profile = lambda: NS(supports=lambda _: False)
+    monkeypatch.setitem(sys.modules, hw.__name__, hw)
+    if already_imported:
+        importlib.import_module(name)
+    plugin.register()
+    mod = importlib.import_module(name)
+    for model, heads in [("qwen3_5_moe_text", 32), ("qwen3_5_text", 48)]:
+        cfg = NS(
+            parallel_config=NS(
+                tensor_parallel_size=4,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+            ),
+            cache_config=NS(
+                use_replayssm=True,
+                mamba_ssm_cache_dtype="float32",
+                mamba_cache_dtype="bfloat16",
+                enable_prefix_caching=True,
+                mamba_cache_mode="align",
+            ),
+            model_config=NS(
+                dtype=torch.bfloat16,
+                hf_text_config=NS(
+                    model_type=model,
+                    linear_key_head_dim=128,
+                    linear_value_head_dim=128,
+                    linear_num_key_heads=16,
+                    linear_num_value_heads=heads,
+                    linear_conv_kernel_dim=4,
+                ),
+            ),
+            speculative_config=NS(num_speculative_tokens=7),
+            kv_transfer_config=None,
+            mamba_config=NS(enable_stochastic_rounding=False),
+        )
+        mod.validate_qwen_gdn_recoverssm(cfg)
+        assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == validate_deferred(cfg).storage_shape
+        assert mod.gdn_mamba_state_dtype_from_config(cfg) == (torch.bfloat16, torch.float32, torch.float32)
+        cfg.cache_config.use_replayssm = False
+        assert len(mod.gdn_mamba_state_shape_from_config(cfg)) == 2
+
+
+@pytest.mark.parametrize("align", [False, True])
+def test_release_commit_uses_real_spec_tokens(monkeypatch, tmp_path, align):
+    """Use pinned metadata and the project commit context up to kernel launch."""
+    from replayssm_ascend.attention import recoverssm_gdn as runtime
+    from replayssm_ascend.layout import GDNReplayLayout
+
+    name = "vllm_ascend.attention.gdn_recoverssm_metadata"
+    setup_release(monkeypatch, tmp_path, name)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.recoverssm_gdn", runtime)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.gdn_attn_builder",
+        NS(AscendGDNAttentionBackend=object, AscendGDNAttentionMetadataBuilder=object),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.recoverssm_metadata",
+        NS(recoverssm_request_indices=None, recoverssm_spec_rows=None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.glm5next.recoverssm_metadata",
+        NS(AscendKDARecoverSSMMetadataBuilder=NS(_normalize_graph_padding=None)),
+    )
+    plugin.register()
+    mod = importlib.import_module(name)
+    planner = Mock()
+    monkeypatch.setattr(runtime, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(runtime, "prepare_commit_plan", planner)
+    monkeypatch.setattr(runtime, "compact_conv_state", Mock())
+    monkeypatch.setattr(runtime, "gdn_recoverssm_commit", Mock())
+    layout = GDNReplayLayout(12, 7, 128, 128, 4)
+    layer = NS(
+        num_k_heads=16,
+        tp_size=4,
+        _gdn_replay_layout=layout,
+        kv_cache=[
+            torch.empty(3, 10, 2560, dtype=torch.bfloat16),
+            torch.empty(3, 12, 128, 128),
+            torch.zeros(3, layout.storage_elements),
+        ],
+    )
+    context = runtime.GDNRecoverSSMCommitContext.create([layer], spec_query_len=8, max_num_reqs=2)
+    # Only one token was verified. The corrupt end offset of 2 fits the
+    # window, the total mixed batch and the padded graph, but exceeds verify.
+    commit = mod.AscendGDNRecoverSSMCommitMetadata(
+        state_indices=torch.tensor([[1], [0]]),
+        query_start_loc=torch.tensor([0, 2, 8]),
+        request_indices=torch.tensor([1]),
+        block_table=torch.tensor([[1, 2], [1, 2]]) if align else None,
+        num_computed_tokens=torch.tensor([0, 127]) if align else None,
+        block_size=128 if align else None,
+    )
+    meta = mod.AscendGDNRecoverSSMMetadata(
+        num_prefills=1,
+        num_prefill_tokens=3,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=1,
+        num_spec_decode_tokens=1,
+        num_actual_tokens=4,
+        recoverssm_commit=commit,
+        recoverssm_context=context,
+    )
+    accepted = torch.tensor([0, 1])
+    post = meta.commit_recoverssm_state(accepted)
+    planner.assert_called_once()
+    assert planner.call_args.args[1].tolist() == [1]
+    assert planner.call_args.args[2].tolist() == [0, 2]
+    assert planner.call_args.kwargs["request_indices"] is commit.request_indices
+    assert planner.call_args.kwargs["num_tokens"] == 1
+    if align:
+        assert post.num_spec_decodes == 1 and post.block_size == 128
+        assert post.block_table is commit.block_table
+        assert post.num_computed_tokens is commit.num_computed_tokens
+        assert post.request_indices is commit.request_indices
+    else:
+        assert post is None
+    meta.recoverssm_commit = None
+    assert meta.commit_recoverssm_state(accepted) is None
+    planner.assert_called_once()

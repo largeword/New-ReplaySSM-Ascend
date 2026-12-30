@@ -1,0 +1,13 @@
+# Triton-Ascend 3.6.0.post4 also brings in its matching triton==3.6.0 dependency.
+torch==2.13.0+cpu
+torch-npu==2.13.0.post2
+triton-ascend==3.6.0.post4
+numpy
+scipy
+packaging
+pyyaml
+psutil
+decorator
+attrs
+setuptools
+einops

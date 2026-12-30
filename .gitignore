@@ -1,0 +1,26 @@
+# Keep additional local checkouts out of the four reference submodules.
+/reference/*
+!/reference/Ascend-Harness/
+!/reference/replayssm-flush-buffer-ysm/
+!/reference/vllm/
+!/reference/vllm-ascend/
+
+# CannBot-managed dependencies
+/.cannbot/
+/.agents/
+/.codex/
+/asc-devkit
+/cann-recipes-infer
+/cann-samples
+/.harness/**/__pycache__/
+/.venv
+/.venv-sim/
+/venv/
+/artifacts/
+/build/
+/dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc

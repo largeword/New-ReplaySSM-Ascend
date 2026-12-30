@@ -1,0 +1,12 @@
+[submodule "reference/Ascend-Harness"]
+	path = reference/Ascend-Harness
+	url = https://github.com/largeword/Ascend-Harness.git
+[submodule "reference/replayssm-flush-buffer-ysm"]
+	path = reference/replayssm-flush-buffer-ysm
+	url = https://github.com/smyao/mk-replayssm-flush-buffer.git
+[submodule "reference/vllm"]
+	path = reference/vllm
+	url = https://github.com/vllm-project/vllm.git
+[submodule "reference/vllm-ascend"]
+	path = reference/vllm-ascend
+	url = https://github.com/vllm-project/vllm-ascend.git

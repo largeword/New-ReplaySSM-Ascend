@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Small, release-specific replacements for the existing GDN hooks."""
+
+import logging
+from functools import wraps
+
+from ..layout import GDNReplayLayout
+from .model import bind_layer
+
+log = logging.getLogger("replayssm_ascend")
+
+
+def refresh_model_alias(module):
+    from vllm_ascend.models import qwen_gdn_recoverssm as model
+
+    module.gdn_mamba_state_shape_from_config = model.gdn_mamba_state_shape_from_config
+
+
+def refresh_validator(module):
+    from vllm_ascend.models import qwen_gdn_recoverssm as model
+
+    module.validate_qwen_gdn_recoverssm = model.validate_qwen_gdn_recoverssm
+
+
+def install_qwen(module):
+    from vllm_ascend.device.device_config import get_ascend_device_type
+
+    if get_ascend_device_type().name != "A3":
+        raise RuntimeError("ReplaySSM requires an A3 build of vLLM-Ascend")
+    from ..attention.gdn import _forward_core
+
+    refresh_model_alias(module)
+    target = module._GDN_PATCH_TARGET
+    original = target.__init__
+    shape = target.get_state_shape
+    core = target._forward_core
+    if core is not module.AscendGatedDeltaNetAttention._forward_core:
+        raise RuntimeError("An incompatible plugin replaced Qwen GDN forward")
+
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        bind_layer(self)
+
+    @wraps(shape)
+    def state_shape(self):
+        layout = getattr(self, "_gdn_replay_layout", None)
+        result = shape(self)
+        if layout is None:
+            return result
+        if len(result) != 3 or not isinstance(layout, GDNReplayLayout):
+            raise ValueError("GDN replay descriptor not initialized")
+        return (*result[:2], layout.storage_shape)
+
+    @wraps(core)
+    def forward(self, *args, **kwargs):
+        if not getattr(self, "use_gdn_recoverssm", False):
+            return core(self, *args, **kwargs)
+        return _forward_core(self, *args, **kwargs)
+
+    target.__init__ = init
+    target.get_state_shape = state_shape
+    target._forward_core = forward
+
+
+def get_context(self):
+    from ..attention.recoverssm_gdn import GDNRecoverSSMCommitContext
+
+    layers = self.vllm_config.compilation_config.static_forward_context
+    if self._context is None:
+        context = GDNRecoverSSMCommitContext.create(
+            [layers[name] for name in self.layer_names],
+            spec_query_len=self.num_spec + 1,
+            max_num_reqs=max(self.vllm_config.scheduler_config.max_num_seqs, self._ones.shape[0]),
+        )
+        log.info(
+            "ReplaySSM commit=%s layers=%d layout=%s",
+            type(context).__module__,
+            len(context.layer_caches),
+            context.layer_caches[0].replay_layout,
+        )
+        self._context = context
+    else:
+        # These addresses are also captured in MRv2 copy and graph state.
+        # Replacing just the Python views would leave captured writes stale.
+        for name, cache in zip(self.layer_names, self._context.layer_caches, strict=True):
+            conv, checkpoint, replay = layers[name].kv_cache
+            header = cache.pending_lens if cache.pending_lens is not None else cache.replay
+            if (
+                conv.data_ptr() != cache.conv_base_addr
+                or checkpoint.data_ptr() != cache.checkpoint_base_addr
+                or replay.data_ptr() != header.data_ptr()
+            ):
+                raise RuntimeError(f"GDN cache rebound for {name}; rebuild MRv2 metadata and recapture graphs")
+    return self._context
+
+
+def install_metadata(module):
+    metadata = module.AscendGDNRecoverSSMMetadata
+
+    @wraps(metadata.commit_recoverssm_state)
+    def commit_recoverssm_state(self, num_accepted_tokens):
+        commit = self.recoverssm_commit
+        if commit is None:
+            return None
+        n = self.num_spec_decodes
+        # The builder counts speculative tokens before padding graph buffers.
+        # A short verify can leave stale records beyond that count even when
+        # the row fits in the maximum speculative window.
+        self.recoverssm_context.commit(
+            num_accepted_tokens,
+            commit.state_indices[:n, 0],
+            commit.query_start_loc[: n + 1],
+            request_indices=commit.request_indices,
+            block_table=commit.block_table,
+            num_computed_tokens=commit.num_computed_tokens,
+            mamba_block_size=commit.block_size,
+            num_tokens=self.num_spec_decode_tokens,
+        )
+        if commit.block_table is None:
+            return None
+        return module.RecoverSSMPostprocessMetadata(
+            num_spec_decodes=n,
+            request_indices=commit.request_indices,
+            block_table=commit.block_table,
+            num_computed_tokens=commit.num_computed_tokens,
+            block_size=commit.block_size,
+        )
+
+    metadata.commit_recoverssm_state = commit_recoverssm_state
+    module.AscendGDNRecoverSSMMetadataBuilder._get_context = get_context

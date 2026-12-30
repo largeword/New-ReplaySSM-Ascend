@@ -1,0 +1,27 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "served_model_name": "qwen3.8",
+  "host": "127.0.0.1",
+  "port": 8989,
+  "devices": [0, 1, 2, 3],
+  "tensor_parallel_size": 4,
+  "data_parallel_size": 1,
+  "dtype": "bfloat16",
+  "mamba_cache_dtype": "bfloat16",
+  "mamba_ssm_cache_dtype": "float32",
+  "enable_prefix_caching": true,
+  "mamba_cache_mode": "align",
+  "speculative_config": {"method": "mtp", "num_speculative_tokens": 7},
+  "enforce_eager": false,
+  "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
+  "max_model_len": 32768,
+  "max_num_seqs": 32,
+  "max_num_batched_tokens": 8192,
+  "gpu_memory_utilization": 0.9,
+  "mooncake": {
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_connector_extra_config": {"use_layerwise": false},
+    "prefill": {"devices": [0, 1, 2, 3], "port": 8990, "kv_port": 36000},
+    "decode": {"devices": [4, 5, 6, 7], "port": 8991, "kv_port": 37000}
+  }
+}
