@@ -26,7 +26,7 @@ CPU 测试使用缩小的张量和 Triton 解释器，以每轮写回的结果�
 
 ## 在 A3 真机上测量内核性能
 
-按 [A3 环境与插件安装说明](../README.md#a3-serve) 配置 CANN 和 `REPLAYSSM_PYTHON`，选择空闲设备。基准脚本只在真机上计时，拒绝使用 Triton 解释器或 CANN 功能仿真器测量性能。`--tp` 决定一个并行进程上的张量形状，脚本只在一张卡上测量单层 GDN。稠密模型默认用 TP2，每卡有 8 个键头、24 个值头。复测原 TP4 形状时指定 `--tp 4`。MoE 模型默认用 TP4，每卡有 4 个键头、8 个值头。
+按 [A3 环境说明](../README.md#a3-serve) 配置 CANN 和 `REPLAYSSM_PYTHON`，选择空闲设备。基准脚本只在真机上计时，拒绝使用 Triton 解释器或 CANN 功能仿真器测量性能。`--tp` 决定一个并行进程上的张量形状，脚本只在一张卡上测量单层 GDN。稠密模型默认用 TP2，每卡有 8 个键头、24 个值头。复测原 TP4 形状时指定 `--tp 4`。MoE 模型默认用 TP4，每卡有 4 个键头、8 个值头。
 
 ```bash
 "${REPLAYSSM_PYTHON:-python3}" -m benchmarks.kernels \
@@ -55,17 +55,28 @@ msprof --output="$PWD/artifacts/a3/profile" \
 
 默认配置会加载 `/mnt/share/weight/Qwen3.8-27B`，使用 0、1 号卡和端口 1010。该配置允许执行模型代码并读取根目录下的本地媒体。请在可信环境中运行，尤其要检查 `native` 的实际监听地址和访问范围。具体设置见[部署说明](serving.md#预览启动配置)。
 
-每次启动后先用[冒烟测试](serving.md#smoke)确认服务工作正常，再暂停其他请求。将下面的 `variant` 设为本次实际运行模式，然后执行测量命令。`--config`、`--model`、`--mtp` 和 `--eager` 应与启动参数一致。使用 Mooncake 拉取模式时加上 `--split`。端口默认从配置文件读取，也可用 `--url` 和 `--prefill-url` 覆盖服务地址。
+每次启动后先用[冒烟测试](serving.md#smoke)确认服务工作正常，再暂停其他请求。将下面的 `variant` 设为本次实际运行模式。`--config`、`--model`、`--mtp` 和 `--eager` 应与启动参数一致。融合部署默认读取 [configs/target.json](../configs/target.json)。
 
 ```bash
 variant=candidate
 "${REPLAYSSM_PYTHON:-python3}" -m benchmarks.service --variant "$variant" \
-    --config configs/target.json --mtp 7 \
+    --mtp 7 \
     --requests 32 --concurrency 4 --prompt-tokens 8193 --output-tokens 128 \
     --output "artifacts/service/dense7-fused/$variant.json"
 ```
 
-收集到两份结果后，在 Bash 中运行对比命令。
+[PD 分离部署](serving.md#split-pd)使用 `--pd-split`，兼容原有的 `--split`。客户端默认读取 [configs/target_pd_split.json](../configs/target_pd_split.json)，直接请求预填充端（9510），再将 `kv_transfer_params` 转交解码端（8900）。计时包括两次请求和 Mooncake 拉取，不包含 1010 端口的代理开销。跨机测量时可用 `--prefill-url` 和 `--url` 分别指定预填充端及解码端地址。
+
+```bash
+variant=candidate
+"${REPLAYSSM_PYTHON:-python3}" -m benchmarks.service --pd-split --variant "$variant" \
+    --mtp 7 --requests 32 --concurrency 4 --prompt-tokens 8193 --output-tokens 128 \
+    --output "artifacts/service/dense7-split/$variant.json"
+```
+
+分离配置的两端均使用 TP2、MTP7，关闭本地前缀缓存。解码端的远端命中计数器仍会记录通过 Mooncake 拉取的词元数。两端每批最多处理 16,384 个词元。若需覆盖分块预填充，可用 `--prompt-tokens 32769`，为解码端保留最后一个词元后，预填充端处理其余 32,768 个词元。
+
+收集到同一种部署方式的两份结果后，在 Bash 中运行对比命令。分离部署将路径中的 `dense7-fused` 改为 `dense7-split`。
 
 ```bash
 "${REPLAYSSM_PYTHON:-python3}" -m benchmarks.service --compare \

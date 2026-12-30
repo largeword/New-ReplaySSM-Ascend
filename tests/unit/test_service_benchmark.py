@@ -7,6 +7,45 @@ import pytest
 from benchmarks import service
 
 
+@pytest.mark.parametrize("flag", [None, "--pd-split", "--split"])
+def test_benchmark_uses_matching_servers(flag, tmp_path, monkeypatch):
+    output = tmp_path / "result.json"
+    args = ["service", "--variant", "candidate", "--requests", "1", "--concurrency", "1", "--output", str(output)]
+    model = "qwen3.8"
+    if flag:
+        args.append(flag)
+    if flag == "--split":
+        # An explicit profile takes precedence even when the legacy flag is used.
+        profile = json.loads(service.DEFAULT_SPLIT_CONFIG.read_text())
+        profile["served_model_name"] = model = "custom"
+        path = tmp_path / "custom.json"
+        path.write_text(json.dumps(profile))
+        args.extend(["--config", str(path), "--mtp", "3"])
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(service, "wait_ready", MagicMock())
+    counts = [{service.DRAFTS: n, service.EXTERNAL_HITS: n if flag else 0} for n in (0, 1)]
+    monkeypatch.setattr(service, "counters", MagicMock(side_effect=counts))
+    row = dict(tokens=128, ttft_ms=2, tpot_ms=1, e2e_ms=129, output_sha256="abc")
+    measure = MagicMock(return_value=row)
+    monkeypatch.setattr(service, "measure", measure)
+    service.main()
+    _, body, endpoint, producer = measure.call_args.args
+    assert body["model"] == model
+    assert endpoint == ("http://127.0.0.1:8900" if flag else "http://127.0.0.1:1010")
+    assert producer == ("http://127.0.0.1:9510" if flag else None)
+    result = json.loads(output.read_text())
+    workload = result["workload"]
+    if flag:
+        assert workload["role"] == "decode"
+        for role in ("config", "prefill_config"):
+            assert workload[role]["speculative_config"]["num_speculative_tokens"] == (3 if flag == "--split" else 7)
+            assert workload[role]["enable_prefix_caching"] is False
+        assert result["counter_delta"][service.EXTERNAL_HITS] == 1
+    else:
+        assert workload["role"] == "fused"
+        assert "prefill_config" not in workload
+
+
 def test_stream_includes_producer_and_handles_multi_token_deltas(monkeypatch):
     client = MagicMock()
     clock = iter([0.0, 0.25, 0.5, 0.75])

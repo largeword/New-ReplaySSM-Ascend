@@ -81,7 +81,7 @@ class _Finder:
 
 
 def register():
-    """Run once per interpreter, including workers spawned via vllm.general_plugins."""
+    """Install hooks once per candidate interpreter. Plain vLLM remains untouched."""
     global _active
     variant = _launched_variant()
     with _lock:

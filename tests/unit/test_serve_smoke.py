@@ -6,8 +6,8 @@ import requests
 
 from tests.e2e import smoke
 
-DECODE = "http://127.0.0.1:8991"
-PREFILL = "http://127.0.0.1:8990"
+DECODE = "http://127.0.0.1:8900"
+PREFILL = "http://127.0.0.1:9510"
 SPLIT = ["--url", DECODE, "--prefill-url", PREFILL, "--max-tokens", "3", "--prompt-tokens", "1025"]
 TRANSFER = {"do_remote_prefill": True, "remote_num_prompt_tokens": 1024, "remote_block_ids": [[123], [21]]}
 

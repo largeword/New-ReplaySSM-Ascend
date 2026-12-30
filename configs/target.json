@@ -32,11 +32,5 @@
   },
   "reasoning_parser": "qwen3",
   "all2all_backend": "allgather_reducescatter",
-  "gpu_memory_utilization": 0.92,
-  "mooncake": {
-    "kv_connector": "MooncakeConnectorV2",
-    "kv_connector_extra_config": {"use_layerwise": false},
-    "prefill": {"devices": [0, 1], "port": 8990, "kv_port": 36000},
-    "decode": {"devices": [2, 3], "port": 8991, "kv_port": 37000}
-  }
+  "gpu_memory_utilization": 0.92
 }

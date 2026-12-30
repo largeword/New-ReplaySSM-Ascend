@@ -4,7 +4,7 @@ if [[ ${BASH_SOURCE[0]} == */* ]]; then
     cd -- "${BASH_SOURCE[0]%/*}"
 fi
 cd ..
-# Use the interpreter from the active Ascend runtime, including its worker plugins.
+# Run from the checkout with the active Ascend interpreter. No install step.
 python_bin=${REPLAYSSM_PYTHON:-}
 if [[ -z "$python_bin" ]]; then
     python_bin=$(command -v python3 || command -v python) || {
@@ -12,4 +12,4 @@ if [[ -z "$python_bin" ]]; then
         exit 127
     }
 fi
-exec "$python_bin" -u -m replayssm_ascend.serve "$@"
+exec "$python_bin" -u -m replayssm_ascend.serve --log-dir artifacts/logs "$@"

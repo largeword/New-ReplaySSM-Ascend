@@ -6,7 +6,9 @@
 
 以 `reference/replayssm-flush-buffer-ysm` 的提交 `190368cd3` 作为只读参考。插件面向原版 vLLM 0.34.0 和 `reference/vllm-ascend` 发布分支的提交 `8c12664c7`。使用默认配置分别启动新进程，对比 `--variant candidate` 的延迟写回与 `--variant native` 的原生 ReplaySSM。原生模式保留 `use_replayssm` 设置。该字段关闭或缺失时验证原生 vLLM 不带 `--use-replayssm`。操作步骤见[启动说明](../README.md#a3-serve)和[部署指南](../docs/serving.md)。
 
-验证插件隔离时，绕过本项目的启动器，按[原生 ReplaySSM 启动说明](../README.md#upstream-replayssm)使用上游命令。`tests/unit/test_original_replayssm.py` 在独立进程中检查插件自动发现、原生命令行解析、平台校验和缓存布局。
+验证免安装启动时，`tests/unit/test_source_bootstrap.py` 使用没有 pip 和项目安装记录的临时环境，检查主进程、模拟 EngineCore 和两个工作进程在首次导入 vLLM 时的 Hook 状态。融合、预填充和解码都要覆盖 `candidate` 与 `native` 两种模式。
+
+验证已安装过插件的环境时，绕过本项目的启动器，按[原生 ReplaySSM 启动说明](../README.md#upstream-replayssm)使用上游命令。`tests/unit/test_original_replayssm.py` 在独立进程中检查插件自动发现、原生命令行解析、平台校验和缓存布局。
 
 每次运行记录实际加载的 vLLM 和插件路径、代码版本、CANN、驱动、芯片型号、模型、张量并行度、图模式和推测深度。
 
@@ -26,7 +28,7 @@
 
 ## 验证与性能分析
 
-真机安装、启动、冒烟测试和性能测量直接使用昇腾环境自带的 Python。启动脚本优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `python3` 和 `python`。以下检查在本地开发环境中执行。
+真机从仓库源码启动，无需安装本项目。启动、冒烟测试和性能测量直接使用昇腾环境自带的 Python。启动脚本优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `python3` 和 `python`。以下检查在本地开发环境中执行。
 
 ```bash
 uv run --locked python .harness/check_replay.py

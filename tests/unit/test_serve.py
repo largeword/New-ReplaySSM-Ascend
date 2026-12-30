@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from replayssm_ascend import serve
-from replayssm_ascend.config import DEFAULT_CONFIG, ROLES, VARIANTS, load_config, serve_argv
+from replayssm_ascend.config import DEFAULT_CONFIG, DEFAULT_SPLIT_CONFIG, ROLES, VARIANTS, load_config, serve_argv
 
 # Independent deployment baseline, with --use-replayssm omitted.
 BARE_SERVE = shlex.split("""
@@ -66,6 +66,7 @@ def test_launcher_does_not_replace_missing_explicit_python(tmp_path):
 
 
 def test_default_and_alternate_model_plans(capsys):
+    assert {"mooncake", "proxy", "env"}.isdisjoint(json.loads(DEFAULT_CONFIG.read_text()))
     assert load_config() == load_config(DEFAULT_CONFIG.with_name("qwen38_27b.json"))
     assert serve.main(["--plan"]) == 0
     plan = json.loads(capsys.readouterr().out)
@@ -136,7 +137,8 @@ def test_native_and_replay_placement_and_cache_isolation():
     assert [arg for arg in native["vllm_argv"] if arg != "--use-replayssm"] == plain["vllm_argv"]
     plugins = candidate["env"]["VLLM_PLUGINS"].split(",")
     assert len(plugins) == len(set(plugins))
-    assert {"other", "ascend", "ascend_kv_connector", "ascend_model", "replayssm_ascend"} <= set(plugins)
+    assert {"other", "ascend", "ascend_kv_connector", "ascend_model"} <= set(plugins)
+    assert "replayssm_ascend" not in plugins
     assert candidate["env"]["REPLAYSSM_VARIANT"] == "candidate"
     assert "_REPLAYSSM_ASCEND_LAUNCH" not in candidate["env"]
     assert "SECRET" not in candidate["env"]
@@ -149,14 +151,15 @@ def test_native_and_replay_placement_and_cache_isolation():
 
 @pytest.mark.parametrize("extra", [None, {}, {"replayssm_config": {}}, {"replayssm_config": {"defer_flush": False}}])
 def test_disabled_or_absent_defer_flush_uses_upstream(tmp_path, extra):
-    settings = json.loads(DEFAULT_CONFIG.read_text())
-    if extra is None:
-        del settings["additional_config"]
-    else:
-        settings["additional_config"] = extra
     path = tmp_path / "upstream.json"
-    path.write_text(json.dumps(settings))
     for role in ROLES:
+        settings = json.loads((DEFAULT_CONFIG if role == "fused" else DEFAULT_SPLIT_CONFIG).read_text())
+        settings["additional_config"].pop("replayssm_config")
+        if extra is not None:
+            settings["additional_config"].update(extra)
+        elif role == "fused":
+            del settings["additional_config"]
+        path.write_text(json.dumps(settings))
         config = load_config(path, role=role)
         expected = serve.service_plan(load_config(role=role), "native", role, {})
         for variant in (None, *VARIANTS):
@@ -164,8 +167,8 @@ def test_disabled_or_absent_defer_flush_uses_upstream(tmp_path, extra):
             assert plan == expected
             assert plan["variant"] == "native"
             assert plan["vllm_argv"].count("--use-replayssm") == 1
-            assert "--additional-config" not in plan["vllm_argv"]
-            assert set(plan["env"]) == {"ASCEND_RT_VISIBLE_DEVICES"}
+            assert "replayssm_config" not in plan["config"].get("additional_config", {})
+            assert "REPLAYSSM_VARIANT" not in plan["env"]
 
 
 def test_explicit_defer_flush_overrides_file(tmp_path, capsys):
@@ -187,18 +190,18 @@ def test_explicit_defer_flush_overrides_file(tmp_path, capsys):
 
 @pytest.mark.parametrize("missing", [True, False])
 def test_disabled_or_absent_replayssm_is_native(tmp_path, capsys, missing):
-    settings = json.loads(DEFAULT_CONFIG.read_text())
-    if missing:
-        del settings["use_replayssm"]
-    else:
-        settings["use_replayssm"] = False
     path = tmp_path / "native.json"
-    path.write_text(json.dumps(settings))
-    for role in ROLES:
+    for role in ("prefill", "decode", "fused"):
+        settings = json.loads((DEFAULT_CONFIG if role == "fused" else DEFAULT_SPLIT_CONFIG).read_text())
+        if missing:
+            del settings["use_replayssm"]
+        else:
+            settings["use_replayssm"] = False
+        path.write_text(json.dumps(settings))
         config = load_config(path, role=role)
         expected = serve.service_plan(dict(load_config(role=role), use_replayssm=False), "native", role, {})
         assert config["use_replayssm"] is False
-        assert "additional_config" not in config
+        assert "replayssm_config" not in config.get("additional_config", {})
         for variant in (None, *VARIANTS):
             assert serve.service_plan(config, variant, role, {}) == expected
             assert serve_argv(config, variant) == expected["vllm_argv"]
@@ -229,17 +232,34 @@ def test_replay_flags_preserve_other_ascend_settings(tmp_path):
 
 def test_split_matches_cache_and_window_across_roles():
     producer, consumer = (load_config(role=role) for role in ("prefill", "decode"))
-    assert (producer.pop("port"), consumer.pop("port")) == (8990, 8991)
-    assert producer.pop("devices") == [0, 1]
-    assert consumer.pop("devices") == [2, 3]
-    for config, kv_role, kv_port in ((producer, "kv_producer", 36000), (consumer, "kv_consumer", 37000)):
-        assert config.pop("kv_transfer_config") == {
+    assert (producer["port"], consumer["port"]) == (9510, 8900)
+    assert producer["devices"] == [0, 1]
+    assert consumer["devices"] == [2, 3]
+    assert (producer["max_num_seqs"], consumer["max_num_seqs"]) == (64, 32)
+    assert producer["allowed_local_media_path"] == "/" and "allowed_local_media_path" not in consumer
+    for config, kv_role, kv_port, engine_id in (
+        (producer, "kv_producer", 53000, "0"),
+        (consumer, "kv_consumer", 58010, "2"),
+    ):
+        assert config["max_num_batched_tokens"] == 16384
+        assert config["speculative_config"] == load_config()["speculative_config"]
+        assert config["enable_prefix_caching"] is False and config["mamba_cache_mode"] == "none"
+        assert config["kv_transfer_config"] == {
             "kv_connector": "MooncakeConnectorV2",
-            "kv_connector_extra_config": {"use_layerwise": False},
+            "kv_connector_extra_config": {name: {"dp_size": 1, "tp_size": 2} for name in ("prefill", "decode")},
+            "kv_buffer_device": "npu",
+            "engine_id": engine_id,
             "kv_role": kv_role,
             "kv_port": kv_port,
         }
-    assert producer == consumer
+    for key in (
+        "compilation_config",
+        "additional_config",
+        "tensor_parallel_size",
+        "data_parallel_size",
+        "use_replayssm",
+    ):
+        assert producer[key] == consumer[key]
 
 
 @pytest.mark.parametrize(
@@ -269,15 +289,20 @@ def test_split_matches_cache_and_window_across_roles():
         ("compilation_config.cudagraph_capture_sizes", [], "cudagraph_capture_sizes"),
         ("compilation_config.cudagraph_capture_sizes", [1, False], "cudagraph_capture_sizes"),
         ("mooncake.decode.devices", [1, 2], "disjoint"),
-        ("mooncake.decode.kv_port", 36002, "conflicting"),
+        ("mooncake.decode.kv_port", 53002, "conflicting"),
         ("mooncake.prefill.kv_port", 65535, "kv_port"),
-        ("mooncake.prefill.port", 8991, "conflicting"),
-        ("mooncake.kv_connector_extra_config.use_layerwise", True, "pull"),
+        ("mooncake.prefill.port", 8900, "conflicting"),
+        ("mooncake.kv_connector_extra_config", {"use_layerwise": True}, "pull"),
+        ("mooncake.decode.engine_id", "0", "engine_id"),
+        ("mooncake.prefill.env", {"OMP_NUM_THREADS": 1}, "env"),
+        ("proxy.port", 58012, "conflicting"),
+        ("proxy.port", 9510, "conflicting"),
         ("mooncake.prefill.tensor_parallel_size", 2, "unknown"),
     ],
 )
 def test_invalid_target(tmp_path, setting, value, error):
-    target = json.loads(DEFAULT_CONFIG.read_text())
+    split = setting.startswith(("mooncake.", "proxy."))
+    target = json.loads((DEFAULT_SPLIT_CONFIG if split else DEFAULT_CONFIG).read_text())
     item = target
     *parents, field = setting.split(".")
     for key in parents:
@@ -286,7 +311,7 @@ def test_invalid_target(tmp_path, setting, value, error):
     path = tmp_path / "bad.json"
     path.write_text(json.dumps(target))
     with pytest.raises(ValueError, match=error):
-        serve_argv(load_config(path, role="prefill" if setting.startswith("mooncake.") else "fused"))
+        serve_argv(load_config(path, role="prefill" if split else "fused"))
 
 
 @pytest.mark.parametrize("use_replayssm", [True, False])
@@ -352,10 +377,19 @@ def test_foreground_registration_and_exit_status(monkeypatch):
         assert sys.argv == ["vllm", *plan["vllm_argv"]]
         return 12
 
+    def exec_candidate(executable, argv, env):
+        assert executable == sys.executable
+        assert argv == [sys.executable, "-u", "-m", "replayssm_ascend._candidate", *plan["vllm_argv"]]
+        assert "_REPLAYSSM_ASCEND_LAUNCH" not in env
+        with patch.dict(os.environ, env, clear=True):
+            result = serve.run_candidate(plan["vllm_argv"])
+            assert "_REPLAYSSM_ASCEND_LAUNCH" not in os.environ
+            return result
+
+    monkeypatch.setattr(serve.os, "execve", exec_candidate)
     monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.main", SimpleNamespace(main=cli))
     with patch.dict(os.environ, REPLAYSSM_VARIANT="candidate", _REPLAYSSM_ASCEND_LAUNCH="1"):
         assert serve.run_service(plan) == 12
-        assert "_REPLAYSSM_ASCEND_LAUNCH" not in os.environ
     assert events == ["candidate", "hook", "launch"]
 
 
@@ -373,7 +407,7 @@ import runpy
 import sys
 from types import SimpleNamespace
 sys.modules["replayssm_ascend.plugin"] = SimpleNamespace(register=lambda: print("registered"))
-runpy.run_module("replayssm_ascend.serve", run_name="__mp_main__")
+runpy.run_module("replayssm_ascend._candidate", run_name="__mp_main__")
 assert "vllm" not in sys.modules
 """
     result = subprocess.run(
@@ -417,17 +451,23 @@ def test_real_vllm_serve_parser(tmp_path: Path):
     for role in ROLES:
         for variant in VARIANTS:
             eager = variant == "native"
-            config = load_config(alternate if eager else DEFAULT_CONFIG, role=role, eager=eager)
+            path = (alternate if eager else DEFAULT_CONFIG) if role == "fused" else DEFAULT_SPLIT_CONFIG
+            config = load_config(path, role=role, eager=eager)
             parsed = parser.parse_args(serve_argv(config, variant))
             assert parsed.model_tag == config["model"]
             assert parsed.use_replayssm is True
-            assert parsed.enable_prefix_caching == (not eager)
+            assert parsed.enable_prefix_caching == (role == "fused" and not eager)
             assert parsed.enforce_eager == eager
             assert parsed.speculative_config == config["speculative_config"]
             assert (parsed.kv_transfer_config is not None) == (role != "fused")
-            assert parsed.disable_hybrid_kv_cache_manager is False
-            expected = {"replayssm_config": {"defer_flush": True}} if variant == "candidate" else {}
+            assert parsed.disable_hybrid_kv_cache_manager is config.get("disable_hybrid_kv_cache_manager")
+            expected = config["additional_config"].copy()
+            if variant == "native":
+                expected.pop("replayssm_config")
             assert parsed.additional_config == expected
+            if role != "fused":
+                assert parsed.kv_transfer_config.kv_port == config["kv_transfer_config"]["kv_port"]
+                assert parsed.kv_transfer_config.engine_id == config["kv_transfer_config"]["engine_id"]
             if not eager:
                 assert parsed.compilation_config.cudagraph_mode.name == "FULL_DECODE_ONLY"
                 sizes = config["compilation_config"]["cudagraph_capture_sizes"]

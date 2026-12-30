@@ -1,10 +1,11 @@
 # 昇腾 A3 上的 ReplaySSM
 
-本项目通过外部插件为 vLLM 的 Qwen GDN 层增加按请求延迟写回状态的功能，无需修改 vLLM 或 vLLM-Ascend 源码。安装插件后，启动方式决定使用哪套实现。
+本项目为 vLLM 的 Qwen GDN 层增加按请求延迟写回状态的功能。**启动脚本在运行时直接从当前仓库加载插件**，无需安装本项目或修改 vLLM、vLLM-Ascend 源码。
 
 | 目标 | 启动入口 |
 | --- | --- |
 | [本项目的延迟写回](#a3-serve) | `bash scripts/install_serve.sh`，使用默认配置 |
+| [PD 分离部署](#pd-split) | `bash scripts/install_serve.sh --pd-split`，同时启动预填充、解码和代理 |
 | [vLLM-Ascend 原有的 ReplaySSM](#native-serve) | `bash scripts/install_serve.sh --variant native`，默认配置保留 `--use-replayssm` |
 | [原生 vLLM，关闭 ReplaySSM](#native-serve) | 将 `use_replayssm` 设为 `false` 或删除该字段，再运行 `bash scripts/install_serve.sh` |
 
@@ -14,26 +15,18 @@
 
 以下命令均从项目根目录执行。默认在 A3 的 **0、1 号卡** 上以 TP2、DP1、MTP7 运行 Qwen3.8-27B，预填充与解码合并部署（PD 融合）。模型目录为 `/mnt/share/weight/Qwen3.8-27B`，服务地址为 `http://127.0.0.1:1010`。如果只想在 CPU 上查看启动参数，可直接跳到[本地开发与验证](#cpu-checks)。
 
-### 1. 准备 A3 环境并安装插件
+### 1. 准备 A3 环境
 
 真机直接使用昇腾环境自带的 Python，无需安装 uv。先加载驱动和 CANN 9.3 环境，确认 Python 3.12 已安装 torch-npu、Triton-Ascend、FLA 和以下两个版本的推理框架。
 
 - vLLM `v0.34.0`，按昇腾构建方式设置 `VLLM_TARGET_DEVICE=empty`。
 - vLLM-Ascend `releases/v0.34.0`，固定提交 `8c12664c734311932338b40358ce8237efa27ae3`，构建目标为 `SOC_VERSION=ascend910_9391`。可以用这个提交中的 `Dockerfile.a3` 准备环境。分离部署还需要 Mooncake。
 
-在已激活的昇腾环境中执行一次插件安装。下面假定解释器名为 `python3`。若机器只提供 `python`，或有多个 Python 环境，将 `REPLAYSSM_PYTHON` 改为 `python` 或对应解释器的绝对路径。模型目录应包含 MTP 权重。
-
-```bash
-export REPLAYSSM_PYTHON=python3
-
-"$REPLAYSSM_PYTHON" -m pip install --no-deps -e .
-```
-
-安装命令将 `replayssm_ascend` 注册到该环境的 `vllm.general_plugins`，使独立启动的工作进程也能发现插件。新终端需加载相同的昇腾环境。启动脚本优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `PATH` 中的 `python3` 和 `python`。如使用自定义解释器，请在每个终端设置同一绝对路径。脚本不会自动激活项目的 CPU 开发环境。
+确认模型目录包含 MTP 权重后，直接在仓库中执行下面的启动命令。脚本不调用 pip，不写入 Python 安装目录，也不要求配置 `PYTHONPATH`。它优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `PATH` 中的 `python3` 和 `python`。有多个环境时，可先执行 `export REPLAYSSM_PYTHON=/path/to/ascend-env/bin/python`，指向原生 vLLM 使用的解释器。
 
 ### 2. 预览参数并启动服务
 
-默认配置在 [configs/target.json](configs/target.json)。其中以下两个开关共同启用按请求延迟写回。
+默认的融合配置在 [configs/target.json](configs/target.json)，不包含 Mooncake 和代理设置。以下两个开关共同启用按请求延迟写回。
 
 ```json
 {
@@ -58,7 +51,9 @@ bash scripts/install_serve.sh --plan
 bash scripts/install_serve.sh
 ```
 
-如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动入口](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。插件检查版本和[关键源码文件的哈希值](replayssm_ascend/integration/release.py)，再接入 GDN 前向计算、状态提交和缓存复制。启动器向 vLLM 传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`。额外的写回设置由本项目插件处理。
+如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动器](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，向 vLLM 传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`。
+
+融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件仍会检查 vLLM 版本和 [vLLM-Ascend 关键源码文件的哈希值](replayssm_ascend/integration/release.py)。
 
 ### 3. 确认服务已启动
 
@@ -72,7 +67,7 @@ curl -fsS http://127.0.0.1:1010/v1/completions \
     -d '{"model":"qwen3.8","prompt":"请计算 17 乘以 23。","temperature":0,"max_tokens":32}'
 ```
 
-启动输出中的 `[replayssm]` 行应显示 `"variant": "candidate"`。在 INFO 级别的日志中，检查 `ReplaySSM pid=... variant=candidate` 以及首次推测解码时的 `ReplaySSM commit=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
+终端会打印融合日志路径 `artifacts/logs/pd_fusion/<时间戳>/fused.log`，可用 `tail -f` 查看该文件。日志中的 `[replayssm]` 行应显示 `"variant": "candidate"`。检查 `ReplaySSM pid=... variant=candidate` 以及首次推测解码时的 `ReplaySSM commit=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
 
 <a id="native-serve"></a>
 
@@ -90,7 +85,7 @@ bash scripts/install_serve.sh --variant native
 
 ## 直接启动 vLLM 原有的 ReplaySSM
 
-安装插件后，仍可直接运行上游的 `vllm serve --use-replayssm`。先停止占用相同设备及端口的服务，直接调用 vLLM 命令行入口。原版 vLLM-Ascend 0.34 不识别插件的 `replayssm_config`，下面的原生命令不传该字段。
+先停止占用相同设备及端口的服务，直接调用上游的 `vllm serve --use-replayssm`。原版 vLLM-Ascend 0.34 不识别插件的 `replayssm_config`，下面的原生命令不传该字段。
 
 ```bash
 export MODEL_PATH=/mnt/share/weight/Qwen3.8-27B
@@ -109,7 +104,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 "${REPLAYSSM_PYTHON:-python3}" \
     --gpu-memory-utilization 0.92
 ```
 
-此时 vLLM-Ascend 自己初始化 ReplaySSM。vLLM 可以发现已安装的插件，但本项目没有为该进程设置启动标记，插件不会修改上游实现。无需卸载插件或手动设置 `VLLM_PLUGINS`。去掉 `--use-replayssm` 即可关闭上游 ReplaySSM。
+此时 vLLM-Ascend 自己初始化 ReplaySSM。即使以前安装过本项目，直接启动的 vLLM 也没有项目启动标记，插件不会修改上游实现。无需卸载插件或手动设置 `VLLM_PLUGINS`。去掉 `--use-replayssm` 即可关闭上游 ReplaySSM。
 
 ## 切换模型、推测深度和部署方式
 
@@ -130,17 +125,39 @@ bash scripts/install_serve.sh --config configs/qwen36_35b_a3b.json \
     --model /models/Qwen3.6-35B-A3B --variant candidate --mtp 3
 ```
 
-[PD 分离部署](docs/serving.md#split-pd)使用 Mooncake 拉取缓存。以稠密模型为例，在两个终端分别执行下面两条命令。两端应使用相同的模型、TP、MTP 深度和插件模式。
+<a id="pd-split"></a>
+
+## 在四张 A3 卡上启动 PD 分离部署
+
+先停止占用 0、1 号卡或 1010 端口的融合服务，并准备好 Mooncake。分离部署独立读取 [configs/target_pd_split.json](configs/target_pd_split.json)。**启动前请核对 `env.NETWORK_CARD_NAME` 和 `proxy.script`**，默认网卡为 `enp209s0f3`，代理脚本为 `/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`。
+
+| 进程 | 物理 NPU | HTTP 端口 | Mooncake 起始端口 | 日志文件 |
+| --- | --- | --- | --- | --- |
+| 预填充 P | 0、1 | 9510 | 53000 | `prefill.log` |
+| 解码 D | 2、3 | 8900 | 58010 | `decode.log` |
+| 代理 | 无 | 1010 | 无 | `proxy.log` |
+
+P 和 D 均使用 Qwen3.8-27B、TP2、DP1、MTP7 和按请求延迟写回。两端关闭前缀缓存，每批最多 16,384 个词元，最大并发序列数分别为 64 和 32。用同一脚本预览并启动三个进程。
 
 ```bash
-# 终端一，预填充服务使用 0、1 号卡，监听 8990 端口
-bash scripts/install_serve.sh --role prefill
-
-# 终端二，解码服务使用 2、3 号卡，监听 8991 端口
-bash scripts/install_serve.sh --role decode
+bash scripts/install_serve.sh --pd-split --plan
+bash scripts/install_serve.sh --pd-split
 ```
 
-两个服务独立运行。外部路由器或[冒烟测试客户端](tests/e2e/smoke.py)将预填充响应中的 `kv_transfer_params` 转交给解码服务。
+每次启动都会在 `artifacts/logs/pd_split/<时间戳>/` 下分别保存三份日志，终端会打印路径。加上 `--log-dir /path/to/logs` 可替换日志根目录，融合和分离部署仍分别使用 `pd_fusion/` 和 `pd_split/`。按 Ctrl+C 可停止本次启动的整组进程。任一进程提前退出时，启动器会停止其余进程并返回非零状态。
+
+在另一个终端分别检查 P、D 和代理，再将请求发到 **代理端口 1010**。代理的 `/healthcheck` 只返回实例登记情况，两个后端的 `/health` 都成功后才能确认服务就绪。
+
+```bash
+curl -fsS http://127.0.0.1:9510/health
+curl -fsS http://127.0.0.1:8900/health
+curl -fsS http://127.0.0.1:1010/healthcheck
+curl -fsS http://127.0.0.1:1010/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3.8","prompt":"请计算 17 乘以 23。","temperature":0,"max_tokens":32}'
+```
+
+要对比上游 ReplaySSM，停止当前服务后运行 `bash scripts/install_serve.sh --pd-split --variant native`。两端都保留 `--use-replayssm` 和昇腾优化参数。接入外部路由器时仍可[单独启动 P、D](docs/serving.md#split-pd)，并用[冒烟测试](docs/serving.md#smoke)核对 Mooncake 缓存传输。
 
 ## 写回策略与对照模式
 

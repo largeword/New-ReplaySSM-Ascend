@@ -13,7 +13,7 @@ from pathlib import Path
 
 import requests
 
-from replayssm_ascend.config import DEFAULT_CONFIG, VARIANTS, load_config
+from replayssm_ascend.config import DEFAULT_CONFIG, DEFAULT_SPLIT_CONFIG, VARIANTS, load_config
 from replayssm_ascend.serve import service_plan
 from tests.e2e.smoke import DRAFTS, EXTERNAL_HITS, completion, counters, wait_ready
 
@@ -83,8 +83,7 @@ def compare(files):
     for run in runs:
         launch = run.get("expected_launch")
         if launch is not None and (
-            launch["variant"] != run["variant"]
-            or launch["config"].get("use_replayssm") is not True
+            launch["variant"] != run["variant"] or launch["config"].get("use_replayssm") is not True
         ):
             raise ValueError("Report label or ReplaySSM setting does not match the launch plan")
     result = dict(candidate["summary"])
@@ -98,12 +97,14 @@ def compare(files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("NATIVE", "CANDIDATE"))
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path, help="override the default fused or split service profile")
     parser.add_argument("--variant", choices=VARIANTS)
     parser.add_argument("--model", help="same checkpoint override used at launch")
     parser.add_argument("--mtp", type=int, choices=[3, 7])
     parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--split", action="store_true")
+    parser.add_argument(
+        "--pd-split", "--split", dest="split", action="store_true", help="measure prefill and decode directly"
+    )
     parser.add_argument("--url")
     parser.add_argument("--prefill-url")
     parser.add_argument("--requests", type=int, default=32)
@@ -118,18 +119,24 @@ def main():
     if not args.variant or min(args.requests, args.concurrency, args.prompt_tokens) < 1 or args.output_tokens < 2:
         parser.error("specify --variant, positive request sizes and at least two output tokens")
     if args.prefill_url and not args.split:
-        parser.error("--prefill-url requires --split")
+        parser.error("--prefill-url requires --pd-split")
     role = "decode" if args.split else "fused"
-    cfg = load_config(args.config, role=role, model=args.model, mtp=args.mtp, eager=args.eager)
-    launch = service_plan(cfg, args.variant, role, {})
+    path = args.config or (DEFAULT_SPLIT_CONFIG if args.split else DEFAULT_CONFIG)
+    overrides = dict(model=args.model, mtp=args.mtp, eager=args.eager)
+    try:
+        cfg = load_config(path, role=role, **overrides)
+        prefill = load_config(path, role="prefill", **overrides) if args.split else None
+        launch = service_plan(cfg, args.variant, role, {})
+    except (OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if launch["variant"] != args.variant:
         parser.error(f"this profile resolves to {launch['variant']}, measure it with --variant {launch['variant']}")
     if args.prompt_tokens + args.output_tokens > cfg["max_model_len"]:
         parser.error("prompt and output exceed model context length")
     endpoint = args.url or f"http://127.0.0.1:{cfg['port']}"
     producer = None
-    if args.split:
-        producer = args.prefill_url or f"http://127.0.0.1:{load_config(args.config, role='prefill')['port']}"
+    if prefill is not None:
+        producer = args.prefill_url or f"http://127.0.0.1:{prefill['port']}"
     name = cfg["served_model_name"]
     seed = 419
     rng = random.Random(seed)
@@ -183,6 +190,8 @@ def main():
         "elapsed_seconds": elapsed,
         "rows": rows,
     }
+    if prefill is not None:
+        result["workload"]["prefill_config"] = prefill
     output = args.output or Path(f"artifacts/service/{args.variant}.json")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2) + "\n")
