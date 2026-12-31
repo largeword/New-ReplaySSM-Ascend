@@ -79,7 +79,7 @@ python3 aisbench_test.py --config ../new_replayssm_ascend/configs/target_pd_spli
 
 `--data_num` 与 `--num-prompts` 等价，指定时必须覆盖并发上限。输入和输出默认分别为 8192 和 1024 个词元。合成数据的 `--prefix-len` 默认 0，计入输入长度。实际词元数以 AISBench 原生报告为准。脚本仅做流式压测，支持 `--test_type stream`。模型支持思考模式时可加 `--enable_think`。固定并发可用 `--output_len 1` 测首词元，此时 TPOT 无法计算。搜索至少需要两个输出词元。
 
-普通预热默认每轮 1 条，`--num-warmups 0` 可关闭。默认 `--warmup-mode isolated` 单独运行预热，使用不同的 `cache_salt` 隔离预热和正式请求。`--warmup-mode native` 沿用 AISBench 原生预热，部分正式请求可能复用缓存。原生预热与正式请求在同一进程运行，缓存计数包含两者，运行峰值仍仅取正式窗口。
+固定并发和自动搜索**默认不预热**，直接发送正式请求。加 `--num-warmups 1` 后每轮先发 1 条。仅设置 `--warmup-mode` 不会增加请求数。启用普通预热后，默认的 `isolated` 模式使用不同的 `cache_salt` 隔离预热和正式请求。`--warmup-mode native` 沿用 AISBench 原生预热，部分正式请求可能复用缓存。原生预热与正式请求在同一进程运行，缓存计数包含两者，运行峰值仍仅取正式窗口。
 
 ### 测量 GSM8K 共享前缀
 
@@ -133,11 +133,13 @@ uv run --locked python -m pytest -n 16 -q
 uv run --locked ruff check aisbench_test.py config.py benchmark tests
 ```
 
-在已安装 AISBench 的环境中，用本地模拟服务和临时分词器验证端到端流程。`--gsm8k` 和 `--fixed` 可分别与 `--pd-split` 组合。
+在已安装 AISBench 的环境中，用本地模拟服务和临时分词器验证端到端流程。冒烟脚本的 `--warmup-mode` 测试用例会显式启用 1 条预热。`--gsm8k` 和 `--fixed` 可分别与 `--pd-split` 组合。
 
 ```bash
 python3 tests/native_smoke.py
 python3 tests/native_smoke.py --pd-split
+python3 tests/native_smoke.py --warmup-mode isolated
+python3 tests/native_smoke.py --pd-split --warmup-mode native
 python3 tests/native_smoke.py --gsm8k
 python3 tests/native_smoke.py --fixed
 ```

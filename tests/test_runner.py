@@ -89,7 +89,15 @@ def test_native_arguments_and_isolation(tmp_path, split):
         cmd = runner.command(config, tmp_path, 8, 32, warmups)
         assert cmd[0] == sys.executable and "ais_bench.benchmark.cli.main" in cmd
         assert cmd[cmd.index("--retry") + 1] == "1"
-        assert cmd[cmd.index("--request-count") + 1] == cmd[cmd.index("--num-prompts") + 1] == "32"
+        assert cmd[cmd.index("--num-prompts") + 1] == "32"
+        assert cmd[cmd.index("--datasets") + 1] == "replay_tokenid"
+        assert not {
+            "--stream",
+            "--no-use-timestamp",
+            "--tokenid-config-request-size",
+            "--tokenid-config-prefix-len",
+            "--request-count",
+        }.intersection(cmd)
         assert cmd[cmd.index("--num-warmups") + 1] == str(warmups)
         return json.loads(cmd[cmd.index("--generation-kwargs") + 1])
 
@@ -246,3 +254,72 @@ def test_full_search_reuses_snapshot_across_concurrencies(tmp_path, monkeypatch)
         assert warm[-1] == full[-1]
     result = json.loads((snapshots[0] / "summary.json").read_text())
     assert result["max_running_batch_size"] == result["client_batch_size"] == 3
+
+
+def test_cli_error_is_visible_even_during_warmup(tmp_path, capsys):
+    message = "main.py: error: unrecognized arguments: --stream --request-count 1"
+    cmd = [sys.executable, "-c", f"import sys; print({message!r}, file=sys.stderr); sys.exit(2)"]
+    with pytest.raises(RuntimeError, match="exited with 2"):
+        runner.execute(cmd, tmp_path / "warmup", "localhost", warmup=True)
+    assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("limits", [[], ["--ttft-ms", "1000", "--tpot-ms", "15"]])
+def test_default_uses_only_formal_requests_for_reference_cli(tmp_path, monkeypatch, limits):
+    from unittest.mock import MagicMock
+
+    from aisbench_test import parse_args
+
+    (tmp_path / "tokenizer_config.json").touch()
+    cfg = parse_args(
+        [
+            "--dataset",
+            "none",
+            "--input_len",
+            "3072",
+            "--output_len",
+            "100",
+            "--data_num",
+            "120",
+            "--concurrency",
+            "32",
+            "--request_rate",
+            "0",
+            *limits,
+            "--work-dir",
+            str(tmp_path),
+            "--path",
+            str(tmp_path),
+            "--cooldown",
+            "0",
+        ]
+    )
+    assert cfg.num_warmups == 0
+    monkeypatch.setattr(runner, "find_spec", lambda _: True)
+    monkeypatch.setattr(runner, "check_model", lambda *a: None)
+    monkeypatch.setattr(runner, "cache_snapshot", lambda *a: {"fused": {}})
+    monkeypatch.setattr(runner, "append_legacy", lambda *a: None)
+    sampler = MagicMock()
+    sampler.return_value.summarize.return_value = {"fused": {"running_peak": 1, "waiting_peak": 0}}
+    monkeypatch.setattr(runner, "Sampler", sampler)
+    monkeypatch.setattr(runner, "read_result", lambda work, **kw: Result(10, 5, 1, 2, work))
+    batches = []
+
+    def execute(cmd, work, host, *, tokenid, warmup, **kwargs):
+        assert not warmup and work.name == "aisbench"
+        assert cmd[cmd.index("--num-warmups") + 1] == "0"
+        assert cmd[cmd.index("--num-prompts") + 1] == "120"
+        assert cmd[cmd.index("--max-out-len") + 1] == "100"
+        assert cmd[cmd.index("--models") + 1] == "vllm_api_stream_chat"
+        assert tokenid == {"RequestCount": 120, "TokenIdConfig": {"RequestSize": 3072, "PrefixLen": 0}}
+        runner.write_tokenid_config(work, tokenid, authenticated=False)
+        settings = Path(cmd[cmd.index("--config-dir") + 1]) / "datasets/replay_tokenid.py"
+        assert "synthetic_gen_tokenid" in settings.read_text()
+        batches.append(int(cmd[cmd.index("--batch-size") + 1]))
+
+    monkeypatch.setattr(runner, "execute", execute)
+    assert runner.run(cfg) == 0
+    summary = json.loads(next(tmp_path.rglob("summary.json")).read_text())
+    assert len(batches) == len(summary["rounds"])
+    assert batches[0] == (1 if limits else 32)
+    assert max(batches) == 32

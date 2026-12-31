@@ -68,7 +68,7 @@ class Settings:
     reverse_dataset: bool = False
     reset_corpus: bool = False
 
-    num_warmups: int = 1
+    num_warmups: int = 0  # 默认直接压测，prefix_test 单独启用前缀预热
     warmup_mode: str = "isolated"
     search: str = "binary"
     min_batch_size: int = 1

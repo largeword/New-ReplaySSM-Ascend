@@ -161,6 +161,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--gsm8k", action="store_true", help="Search with GSM8K prefix warmup")
     modes.add_argument("--fixed", action="store_true", help="Run one-token GSM8K with API authentication")
+    modes.add_argument(
+        "--warmup-mode", choices=("isolated", "native"), help="Explicitly warm up one synthetic request"
+    )
     args = parser.parse_args()
     split = args.pd_split
     gsm8k = args.gsm8k or args.fixed
@@ -193,13 +196,13 @@ def main():
             ]
             if args.gsm8k:
                 command += ["--prefix_test", "--repeat_rate", "0.5", "--prefix_num", "1", "--warmup_output_len", "1"]
-            else:
-                command += ["--num-warmups", "0"]
         else:
             command += [
-                "--input-len", "12", "--output-len", "5", "--num-prompts", "4",
-                "--max-batch-size", "2", "--num-warmups", "1", "--warmup-mode", "native" if split else "isolated",
+                "--dataset", "none", "--input_len", "12", "--output_len", "5", "--data_num", "4",
+                "--concurrency", "2", "--request_rate", "0",
             ]
+            if args.warmup_mode:
+                command += ["--num-warmups", "1", "--warmup-mode", args.warmup_mode]
         if split:
             command += ["--pd-split", "--prefill-port", str(ports["prefill"]), "--decode-port", str(ports["decode"])]
         # fmt: on
@@ -216,18 +219,23 @@ def main():
         assert b"Performance Parameters" in proc.stdout
         assert b"\x1b" not in proc.stdout and b"\r" not in proc.stdout
         (path,) = work.rglob("summary.json")
-        assert len(requests) == (4 if args.fixed else 10)
+        assert len(requests) == (4 if args.fixed else 10 if args.gsm8k or args.warmup_mode else 8)
+        if not args.gsm8k and not args.warmup_mode:
+            assert not list(path.parent.glob("bs_*/warmup"))
         for req in requests:
             assert req["model"] == "qwen3.8" and req["stream"] is True and req["ignore_eos"] is True
         if gsm8k:
             check_gsm8k(path.parent, requests, args.fixed)
-        elif split:
+        elif args.warmup_mode == "native":
             assert all("cache_salt" not in req for req in requests)
-        else:
+        elif args.warmup_mode == "isolated":
             # Each of two rounds has a separate warmup followed by four formal requests.
             salts = [req["cache_salt"] for req in requests]
             assert all(salts) and len(set(salts)) == 4
             assert len(set(salts[1:5])) == len(set(salts[6:])) == 1
+        else:
+            salts = [req["cache_salt"] for req in requests]
+            assert len(set(salts[:4])) == len(set(salts[4:])) == 1 and salts[0] != salts[4]
         result = json.loads(path.read_text(encoding="utf-8"))
         assert result["status"] == ("completed" if args.fixed else "passed")
         assert result["max_running_batch_size"] == (None if args.fixed else 1)

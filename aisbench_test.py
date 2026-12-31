@@ -216,7 +216,6 @@ def parse_args(argv=None) -> Settings:
         "prefix_len",
         "min_batch_size",
         "max_batch_size",
-        "num_warmups",
         "interval_ms",
         "repeat",
         "npu_num",
@@ -239,6 +238,7 @@ def parse_args(argv=None) -> Settings:
     option("dataset_prefix", help="外部预热 JSONL，none 等同于省略")
     option("repeat_rate", type=ratio, help="共享比例，如 0.5 或 50%%")
     option("prefix_mode", choices=("per_tier", "shared"))
+    option("num_warmups", type=int, help="每轮普通预热请求数，默认 0。--prefix_test 单独控制前缀预热")
     option("warmup_mode", choices=("isolated", "native"))
     option("search", choices=("binary", "full"))
     option("test_type", choices=("stream",), help="流式性能测试")

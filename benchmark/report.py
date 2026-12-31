@@ -120,10 +120,9 @@ class Report:
             return
         self.save("passed" if winner else "no_match", winner=winner)
         cfg = self.cfg
+        warmup = "prefix_test" if cfg.prefix_test else (cfg.warmup_mode if cfg.num_warmups else "无预热")
         print("\n========== AISBench Search Summary ==========")
-        print(
-            f"{self.mode} · {cfg.model_name} · {cfg.dataset_type} · {'prefix_test' if cfg.prefix_test else cfg.warmup_mode}"
-        )
+        print(f"{self.mode} · {cfg.model_name} · {cfg.dataset_type} · {warmup}")
         print(f"TTFT ({cfg.ttft_stat}) <= {cfg.ttft_ms:g} ms    TPOT ({cfg.tpot_stat}) <= {cfg.tpot_ms:g} ms")
         print(
             f"{cfg.search} · client BS {cfg.min_batch_size}–{cfg.max_batch_size} · sampling {cfg.interval_ms} ms"

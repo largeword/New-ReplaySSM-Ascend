@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,6 +50,7 @@ def execute(
     dataset: Path | None = None,
     api_key: str = "",
     output: Path | None = None,
+    tokenid: dict | None = None,
 ) -> None:
     work.mkdir(parents=True, exist_ok=False)
     log_path = work / "aisbench.log"
@@ -56,6 +58,8 @@ def execute(
     if api_key:
         env["AISBENCH_API_KEY"] = api_key
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+    if tokenid is not None:
+        write_tokenid_config(work, tokenid, authenticated=bool(api_key))
     if dataset:
         # The installed GSM8K loader expects both files, even for zero-shot inference.
         cache = work / "cache"
@@ -102,7 +106,7 @@ def execute(
                         continue
                     if "Performance Results of task" in line and not warmup:
                         display = True
-                    if any(tag in line for tag in ("[ERROR", "[CRITICAL", "Traceback")):
+                    if any(tag in line for tag in ("[ERROR", "[CRITICAL", "Traceback", ": error:")):
                         display = True
                     # The native monitor redraws a dashboard and transiently warns
                     # before its status file exists. Keep it in the raw log.
@@ -124,6 +128,23 @@ def execute(
             raise
 
 
+def write_tokenid_config(work: Path, tokenid: dict, *, authenticated: bool) -> None:
+    """Use the installed native dataset without relying on newer CLI overrides."""
+    directory = work / "client_configs"
+    (directory / "datasets").mkdir(parents=True)
+    # MMEngine loads the native reader, tokenizer and inferencer via read_base.
+    (directory / "datasets/replay_tokenid.py").write_text(
+        "from mmengine.config import read_base\n"
+        "with read_base():\n"
+        "    from ais_bench.benchmark.configs.datasets.synthetic.synthetic_gen_tokenid import synthetic_datasets\n"
+        f"synthetic_datasets[0]['config'].update({tokenid!r})\n",
+        encoding="utf-8",
+    )
+    if authenticated:
+        (directory / "models").mkdir()
+        shutil.copyfile(ROOT / "client_configs/models/replay_auth.py", directory / "models/replay_auth.py")
+
+
 def command(
     cfg: Settings, work: Path, batch: int, count: int, warmups: int, *, salt: str | None = None
 ) -> list[str]:
@@ -138,21 +159,18 @@ def command(
         sys.executable, "-u", "-m", "ais_bench.benchmark.cli.main",
         "--mode", "perf", "--summarizer", "default_perf", "--debug",
         "--models", "replay_auth" if cfg.api_key else "vllm_api_stream_chat",
-        "--datasets", "synthetic_gen_tokenid" if synthetic else "gsm8k_gen_0_shot_cot_str_perf",
-        "--stream", "--request-rate", str(cfg.request_rate), "--no-use-timestamp", "--retry", "1",
+        "--datasets", "replay_tokenid" if synthetic else "gsm8k_gen_0_shot_cot_str_perf",
+        "--request-rate", str(cfg.request_rate), "--retry", "1",
         "--host-ip", cfg.host_ip, "--host-port", str(cfg.host_port),
         "--model-name", cfg.model_name, "--path", str(cfg.path), "--work-dir", str(work),
         "--max-out-len", str(cfg.output_len), "--generation-kwargs", json.dumps(generation),
         "--batch-size", str(batch), "--num-prompts", str(count), "--num-warmups", str(warmups),
     ]
-    if synthetic:
-        args.extend(["--tokenid-config-request-size", str(cfg.input_len),
-                     "--tokenid-config-prefix-len", str(cfg.prefix_len), "--request-count", str(count)])
     # fmt: on
     if cfg.url:
         args.extend(["--url", cfg.url])
-    if cfg.api_key:
-        args.extend(["--config-dir", str(ROOT / "client_configs")])
+    if synthetic or cfg.api_key:
+        args.extend(["--config-dir", str((work if synthetic else ROOT) / "client_configs")])
     return args
 
 
@@ -182,9 +200,22 @@ def run(cfg: Settings) -> int:
     def invoke(work, stage, size, count, source, *, warmup, salt=None):
         native = not warmup and not stage.prefix_test and stage.warmup_mode == "native"
         args = command(stage, work, size, count, stage.num_warmups if native else 0, salt=salt)
+        tokenid = None
+        if stage.dataset_type == "synthetic":
+            tokenid = dict(
+                RequestCount=count,
+                TokenIdConfig=dict(RequestSize=stage.input_len, PrefixLen=stage.prefix_len),
+            )
         before = snapshot()
         execute(
-            args, work, host, warmup=warmup, dataset=source, api_key=stage.api_key, output=report.directory
+            args,
+            work,
+            host,
+            warmup=warmup,
+            dataset=source,
+            api_key=stage.api_key,
+            output=report.directory,
+            tokenid=tokenid,
         )
         after = snapshot()
         delta = cache_delta(before, after)
