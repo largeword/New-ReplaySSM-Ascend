@@ -77,7 +77,8 @@ def test_default_and_alternate_model_plans(capsys):
     assert plan["vllm_argv"].count("--no-disable-hybrid-kv-cache-manager") == 1
     assert "--kv-transfer-config" not in plan["vllm_argv"]
     argv = plan["vllm_argv"]
-    assert json.loads(argv[argv.index("--additional-config") + 1]) == {"replayssm_config": {"defer_flush": True}}
+    assert plan["config"]["additional_config"] == {"replayssm_config": {"defer_flush": True}}
+    assert "--additional-config" not in argv
     assert plan["config"]["speculative_config"] == {"method": "qwen3_5_mtp", "num_speculative_tokens": 7}
     assert plan["config"]["compilation_config"] == json.loads(BARE_SERVE[BARE_SERVE.index("--compilation-config") + 1])
     assert plan["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "0,1"
@@ -179,7 +180,9 @@ def test_explicit_defer_flush_overrides_file(tmp_path, capsys):
     on = ["--additional-config", '{"replayssm_config":{"defer_flush":true}}']
     off = ["--additional-config", '{"replayssm_config":{"defer_flush":false}}']
     assert serve.main(["--config", str(path), "--plan", *on]) == 0
-    assert json.loads(capsys.readouterr().out)["variant"] == "candidate"
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["variant"] == "candidate"
+    assert "--additional-config" not in plan["vllm_argv"]
     for flags in (off, ["--variant", "candidate", *off], ["--variant", "native", *on]):
         assert serve.main(["--plan", *flags]) == 0
         plan = json.loads(capsys.readouterr().out)
@@ -226,8 +229,7 @@ def test_replay_flags_preserve_other_ascend_settings(tmp_path):
     for mode in VARIANTS:
         argv = serve_argv(config, mode)
         extra = json.loads(argv[argv.index("--additional-config") + 1])
-        assert extra.pop("enable_cpu_binding") is False
-        assert ("replayssm_config" in extra) == (mode == "candidate")
+        assert extra == {"enable_cpu_binding": False}
 
 
 def test_split_matches_cache_and_window_across_roles():
@@ -464,8 +466,7 @@ def test_real_vllm_serve_parser(tmp_path: Path):
             assert (parsed.kv_transfer_config is not None) == (role != "fused")
             assert parsed.disable_hybrid_kv_cache_manager is config.get("disable_hybrid_kv_cache_manager")
             expected = config["additional_config"].copy()
-            if variant == "native":
-                expected.pop("replayssm_config")
+            expected.pop("replayssm_config")
             assert parsed.additional_config == expected
             if role != "fused":
                 assert parsed.kv_transfer_config.kv_port == config["kv_transfer_config"]["kv_port"]

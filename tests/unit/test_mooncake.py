@@ -78,7 +78,7 @@ def descriptor(mod, depth=7, deferred=True):
         ),
         speculative_config=NS(num_speculative_tokens=depth),
         cache_config=NS(use_replayssm=True),
-        additional_config={"replayssm_config": {"defer_flush": deferred}},
+        additional_config={},
     )
     replay = gdn_replay_layout_from_config(cfg).storage_shape if deferred else (2, depth + 1, 17)
     spec = mod.MambaSpec(
@@ -122,7 +122,9 @@ def register(mod, cfg, spec, padding):
 
 
 @pytest.mark.parametrize("depth,deferred", [(7, True), (3, True), (7, False)])
-def test_registration_and_pull(upstream, depth, deferred):
+def test_registration_and_pull(monkeypatch, upstream, depth, deferred):
+    if not deferred:
+        monkeypatch.delenv("_REPLAYSSM_ASCEND_LAUNCH")
     cfg, spec = descriptor(upstream, depth, deferred)
     producer, src = register(upstream, cfg, spec, padding=8)
     consumer, dst = register(upstream, cfg, spec, padding=16)

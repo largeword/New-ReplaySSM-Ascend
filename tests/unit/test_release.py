@@ -44,6 +44,7 @@ def release_tree(dest):
     targets = (name.removeprefix("vllm_ascend.").replace(".", "/") + ".py" for name in plugin._HOOKS)
     for rel in (
         *targets,
+        "ascend_config.py",
         "attention/gdn.py",
         "attention/tree_attention/common_tree.py",
         "models/qwen4_exp/recoverssm_config.py",
@@ -127,8 +128,8 @@ def test_only_split_requires_mooncake(monkeypatch, tmp_path):
         monkeypatch.setenv("REPLAYSSM_ROLE", role)
         with pytest.raises(RuntimeError, match="mooncake.base_worker"):
             plugin.verify_release(root)
-    (root / "ascend_config.py").unlink()
-    with pytest.raises(RuntimeError, match="missing hook target .*ascend_config.py"):
+    (root / "models/qwen_gdn_recoverssm.py").unlink()
+    with pytest.raises(RuntimeError, match="missing hook target .*qwen_gdn_recoverssm.py"):
         plugin.verify_release(root)
 
 
@@ -144,17 +145,9 @@ def setup_release(monkeypatch, tmp_path, name):
         del sys.modules[key]
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path, changed):
-    """The real Ascend dataclass rejects extension keys without the launch hook."""
-    from pydantic import ValidationError
-
+def load_ascend_config(monkeypatch, tmp_path):
     name = "vllm_ascend.ascend_config"
     setup_release(monkeypatch, tmp_path, name)
-    if changed:
-        path = tmp_path / "vllm_ascend/ascend_config.py"
-        with path.open("a") as file:
-            file.write("\n# Local build\nEXTRA_CONFIG = True\n")
     hw = NS(
         DeviceAdaptorFamily=NS(FP8_OPTIMIZED=1),
         HardwareCapability=NS(NPUGRAPH_EX=0),
@@ -173,22 +166,25 @@ def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path, ch
         "vllm_ascend.distributed.expert_transfer.expert_offload_config",
         NS(validate_expert_offload_config=None),
     )
-    cls = importlib.import_module(name).AscendConfig
-    settings = {"sparse_kv_offload_config": None, "replayssm_config": {"defer_flush": True}}
-    with pytest.raises(ValidationError, match="replayssm_config"):
-        cls(**settings)
+    return importlib.import_module(name)
+
+
+def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+
+    cls = load_ascend_config(monkeypatch, tmp_path).AscendConfig
+    original = cls.__init__
     plugin.register()
-    assert cls(**settings, enable_cpu_binding=False).enable_cpu_binding is False
-    with pytest.raises(ValidationError, match="unrelated_key"):
-        cls(**settings, unrelated_key=True)
-    with pytest.raises(ValueError, match="conflicts"):
-        cls(sparse_kv_offload_config=None, replayssm_config={"defer_flush": False})
+    assert cls.__init__ is original
+    assert cls(sparse_kv_offload_config=None, enable_cpu_binding=False).enable_cpu_binding is False
+    for key in ("replayssm_config", "unrelated_key"):
+        with pytest.raises(ValidationError, match=key):
+            cls(sparse_kv_offload_config=None, **{key: {"defer_flush": True}})
 
 
 @pytest.mark.parametrize(
     "module,source,missing",
     [
-        ("ascend_config", "class RenamedConfig: pass", "AscendConfig"),
         ("models.qwen_gdn_recoverssm", "def _uses_gdn_recoverssm(config, required): pass", "required"),
         ("models.qwen_gdn_recoverssm", "def _uses_gdn_recoverssm(config): pass", "gdn_mamba_state_shape_from_config"),
     ],
@@ -248,7 +244,7 @@ def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
     mod = importlib.import_module(name)
     for model, heads, tp in [("qwen3_5_moe_text", 32, 4), ("qwen3_5_text", 48, 4), ("qwen3_5_text", 48, 2)]:
         cfg = NS(
-            additional_config={"replayssm_config": {"defer_flush": True}},
+            additional_config={},
             parallel_config=NS(
                 tensor_parallel_size=tp,
                 pipeline_parallel_size=1,
@@ -279,8 +275,9 @@ def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
         mod.validate_qwen_gdn_recoverssm(cfg)
         assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == validate_deferred(cfg).storage_shape
         assert mod.gdn_mamba_state_dtype_from_config(cfg) == (torch.bfloat16, torch.float32, torch.float32)
-        cfg.additional_config["replayssm_config"]["defer_flush"] = False
-        assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == (heads // tp, 8, 257)
+        with monkeypatch.context() as native:
+            native.delenv("_REPLAYSSM_ASCEND_LAUNCH")
+            assert mod.gdn_mamba_state_shape_from_config(cfg)[2] == (heads // tp, 8, 257)
         cfg.cache_config.use_replayssm = False
         assert len(mod.gdn_mamba_state_shape_from_config(cfg)) == 2
 

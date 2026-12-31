@@ -23,6 +23,8 @@ bash scripts/install_serve.sh --config configs/qwen36_35b_a3b.json --variant nat
 
 未指定 `--variant native` 且 `use_replayssm=true` 时，可通过项目启动器的 `--additional-config` 临时覆盖文件中的 `replayssm_config`。只有两个开关都为 `true` 时才启用 `candidate`。任一开关关闭或缺失时，即使指定 `--variant candidate`，服务仍按 `native` 启动。
 
+启动器解析 `replayssm_config`，将生效模式传递给工作进程。预览中的 `config.additional_config` 保留启用延迟写回的配置，实际传给 vLLM 的 `vllm_argv` 只包含上游选项。融合部署默认省略 `--additional-config`，分离部署保留 `enable_fused_mc2`、`enable_cpu_binding` 和 `enable_flashcomm1`。这样 MTP 草稿模型可以沿用上游的严格配置校验。
+
 使用项目默认配置时，下面前两条命令均预览上游 ReplaySSM，最后一条预览项目延迟写回。
 
 ```bash

@@ -323,8 +323,10 @@ def resolve_launch(config: dict, variant: str | None) -> tuple[str, dict, list[s
             raise ValueError("ReplaySSM requires bfloat16 activations and convolution cache")
         if config["mamba_ssm_cache_dtype"] != "float32":
             raise ValueError("ReplaySSM requires float32 SSM checkpoints")
-        extra["replayssm_config"] = replay
-    if extra:
+        # Keep the user's switch visible in the plan and cache key. Ascend
+        # revalidates additional_config when MTP builds the draft VllmConfig.
+        config["additional_config"] = {**extra, "replayssm_config": replay}
+    elif extra:
         config["additional_config"] = extra
     else:
         config.pop("additional_config", None)
@@ -339,11 +341,13 @@ def resolve_launch(config: dict, variant: str | None) -> tuple[str, dict, list[s
         args.append("--use-replayssm")
     if config["enforce_eager"]:
         args.append("--enforce-eager")
-    for name in ("speculative_config", "compilation_config", "kv_transfer_config", "additional_config"):
+    for name in ("speculative_config", "compilation_config", "kv_transfer_config"):
         if name in config:
             args.extend(
                 ("--" + name.replace("_", "-"), json.dumps(config[name], separators=(",", ":"), allow_nan=False))
             )
+    if extra:
+        args.extend(("--additional-config", json.dumps(extra, separators=(",", ":"), allow_nan=False)))
     return variant, config, args
 
 

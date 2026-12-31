@@ -53,7 +53,7 @@ bash scripts/install_serve.sh --plan
 bash scripts/install_serve.sh
 ```
 
-如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动器](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，向 vLLM 传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`。
+如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动器](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，向 vLLM 传入 `--use-replayssm`。启动器自行处理 `replayssm_config.defer_flush`，避免 MTP 创建草稿模型时将项目专用字段传入昇腾配置校验。预览时可在 `config` 里看到这个开关，`vllm_argv` 中会省略它。
 
 融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件在加载模块时核对[实际使用的 vLLM-Ascend 接口](replayssm_ascend/integration/release.py)。注释、格式和无关配置项的变化不会阻止启动。仅分离部署检查 Mooncake 接口。
 

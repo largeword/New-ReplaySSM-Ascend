@@ -51,7 +51,7 @@ msprof --output="$PWD/artifacts/a3/profile" \
 
 ## 对比服务性能
 
-两次测量共用一份 `use_replayssm=true` 且 `additional_config.replayssm_config.defer_flush=true` 的配置。分别用 `--variant native` 和 `--variant candidate` 启动服务。建议先加 `--plan`，确认两次的 `vllm_argv` 都包含 `--use-replayssm`，且只有 `candidate` 包含延迟写回设置。若总开关关闭或缺失，`native` 会省略 `--use-replayssm`。若任一开关关闭或缺失，指定 `--variant candidate` 也只会启动 `native`，此时无法对比两种实现。
+两次测量共用一份 `use_replayssm=true` 且 `additional_config.replayssm_config.defer_flush=true` 的配置。分别用 `--variant native` 和 `--variant candidate` 启动服务。建议先加 `--plan`，确认两次的 `vllm_argv` 都包含 `--use-replayssm`，再看 `variant` 和 `config` 确认只有 `candidate` 启用了延迟写回。两种模式的 `vllm_argv` 都会省略项目专用的 `replayssm_config`。若总开关关闭或缺失，`native` 会省略 `--use-replayssm`。若任一开关关闭或缺失，指定 `--variant candidate` 也只会启动 `native`，此时无法对比两种实现。
 
 默认配置会加载 `/mnt/share/weight/Qwen3.8-27B`，使用 0、1 号卡和端口 1010。该配置允许执行模型代码并读取根目录下的本地媒体。请在可信环境中运行，尤其要检查 `native` 的实际监听地址和访问范围。具体设置见[部署说明](serving.md#预览启动配置)。
 

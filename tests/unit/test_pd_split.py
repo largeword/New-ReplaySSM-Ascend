@@ -124,7 +124,7 @@ if '--kv-transfer-config' not in sys.argv:
     sys.exit(0)
 assert not {'http_proxy','HTTPS_PROXY','ALL_PROXY'}.intersection(os.environ)
 extra = json.loads(sys.argv[sys.argv.index('--additional-config')+1])
-assert ('replayssm_config' in extra) == candidate and extra['enable_fused_mc2'] == 2
+assert extra == {'enable_fused_mc2': 2, 'enable_cpu_binding': True, 'enable_flashcomm1': True}
 transfer = json.loads(sys.argv[sys.argv.index('--kv-transfer-config')+1])
 role = transfer['kv_role']
 def main():

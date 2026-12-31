@@ -31,6 +31,18 @@ from vllm_ascend.models import qwen_gdn_recoverssm as gdn
 
 shape = gdn.gdn_mamba_state_shape_from_config
 if os.environ["EXPECTED_VARIANT"] == "candidate":
+    from types import SimpleNamespace as NS
+    from replayssm_ascend.integration.model import use_gdn_deferred_flush
+
+    cfg = NS(
+        cache_config=NS(use_replayssm=True),
+        speculative_config=NS(num_speculative_tokens=7),
+        model_config=NS(hf_text_config=NS(model_type="qwen3_5_text")),
+        additional_config={},
+    )
+    assert use_gdn_deferred_flush(cfg)
+    cfg.cache_config.use_replayssm = False
+    assert not use_gdn_deferred_flush(cfg)
     plugin = sys.modules["replayssm_ascend.plugin"]
     assert Path(plugin.__file__).resolve() == Path("replayssm_ascend/plugin.py").resolve()
     assert plugin._active == "candidate"

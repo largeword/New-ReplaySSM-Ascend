@@ -17,7 +17,6 @@ from .integration.release import verify_module
 # The alias callbacks also handle engine-core processes that loaded Ascend first.
 _MOONCAKE = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker"
 _HOOKS = {
-    "vllm_ascend.ascend_config": "integration.hooks.install_ascend_config",
     "vllm_ascend.models.qwen_gdn_recoverssm": "integration.model.install_descriptors",
     "vllm_ascend.patch.platform.patch_replayssm_config": "integration.hooks.refresh_validator",
     "vllm_ascend.models.qwen3_5_vl": "integration.hooks.refresh_model_alias",

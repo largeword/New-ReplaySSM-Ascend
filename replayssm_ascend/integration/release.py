@@ -50,8 +50,6 @@ _KEYWORDS = {
 def verify_module(module):
     """Inspect after normal module execution, before replacing any methods."""
     name = module.__name__.removeprefix("vllm_ascend.")
-    if name == "ascend_config" and not isinstance(getattr(module, "AscendConfig", None), type):
-        raise RuntimeError(f"Incompatible Ascend module {module.__name__}: expected class AscendConfig")
     calls = _CALLS.get(name, {})
     if name.endswith(".mooncake.base_worker") and hasattr(module, "_persistent_mamba_transfer_spec"):
         calls = {**calls, "_persistent_mamba_transfer_spec": 2}
