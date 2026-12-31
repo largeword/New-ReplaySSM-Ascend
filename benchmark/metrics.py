@@ -89,15 +89,23 @@ class Sampler:
         self._stop = threading.Event()
         self._threads = []
 
-    def preflight(self) -> None:
+    def preflight(self, *, wait_for_idle: bool = False) -> None:
+        # After an early stop the service may still be cancelling in-flight
+        # requests. Only then allow a brief drain before the next trial.
+        deadline = time.monotonic() + (5 if wait_for_idle else 0)
         for role, url in self.urls.items():
-            try:
-                gauges = _scrape(url, self.model, self._key)
-            except (ValueError, RuntimeError) as exc:
-                raise RuntimeError(f"Cannot sample {role} at {url}: {exc}") from exc
-            if gauges["running"] or gauges["waiting"]:
-                raise RuntimeError(f"{role} is busy at {url}. Run the benchmark on an idle service")
-            self._engines[role] = gauges["engines"]
+            while True:
+                try:
+                    gauges = _scrape(url, self.model, self._key)
+                except (ValueError, RuntimeError) as exc:
+                    raise RuntimeError(f"Cannot sample {role} at {url}: {exc}") from exc
+                if not gauges["running"] and not gauges["waiting"]:
+                    self._engines[role] = gauges["engines"]
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"{role} is busy at {url}. Run the benchmark on an idle service")
+                time.sleep(min(remaining, max(0.5, self.interval)))
 
     def _poll(self, role: str, url: str) -> None:
         while not self._stop.is_set():

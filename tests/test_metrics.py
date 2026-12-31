@@ -308,3 +308,19 @@ def test_disabled_cache_retains_external_measurement(server, capsys):
     assert delta["prefill"]["external"]["hit_rate"] == 0.2
     print_cache(delta)
     assert "服务已关闭前缀缓存" in capsys.readouterr().out
+
+
+def test_preflight_drains_only_after_interrupted_confirmation(monkeypatch):
+    from benchmark import metrics
+
+    sampler = Sampler({"fused": "http://localhost"}, "qwen3.8", 100)
+    busy = {"running": 2, "waiting": 0, "engines": ["0"]}
+    snapshots = iter([busy, busy, {**busy, "running": 0}])
+    delays = []
+    monkeypatch.setattr(metrics, "_scrape", lambda *_: next(snapshots))
+    monkeypatch.setattr(metrics.time, "sleep", delays.append)
+    with pytest.raises(RuntimeError, match="busy"):
+        sampler.preflight()
+    assert not delays
+    sampler.preflight(wait_for_idle=True)
+    assert delays == [0.5]

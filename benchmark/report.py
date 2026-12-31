@@ -10,6 +10,7 @@ from pathlib import Path
 
 from config import Settings
 
+from .confirmation import EarlyStop
 from .native import Result
 
 
@@ -59,7 +60,9 @@ class Report:
         )
         print(f"AISBench {self.mode} · {cfg.model_name} · {self.directory}", flush=True)
 
-    def record(self, batch: int, attempt: int, count: int, result: Result, stats: dict) -> int | None:
+    def record(
+        self, batch: int, attempt: int, count: int, result: Result, stats: dict, *, quick=False
+    ) -> int | None:
         passed = None
         if self.cfg.searching:
             passed = result.ttft_ms <= self.cfg.ttft_ms and result.tpot_ms <= self.cfg.tpot_ms
@@ -74,6 +77,9 @@ class Report:
             "client_batch_size": batch,
             "attempt": attempt,
             "requests": count,
+            "completed_requests": count,
+            "quick_confirm": quick,
+            "early_stopped": False,
             "running_peak": running,
             "waiting_peak": stats[self.role]["waiting_peak"],
             "ttft_ms": result.ttft_ms,
@@ -88,6 +94,29 @@ class Report:
         self.rows.append(row)
         self.save("running")
         return running if passed else None
+
+    def record_stop(self, batch: int, count: int, stop: EarlyStop, *, quick: bool):
+        # No native report exists for an interrupted confirmation. Keep bounds
+        # separate from latencies so a partial result cannot enter the ranking.
+        self.rows.append(
+            {
+                "client_batch_size": batch,
+                "attempt": 2,
+                "requests": count,
+                "quick_confirm": quick,
+                "early_stopped": True,
+                "passed": False,
+                "running_peak": None,
+                "waiting_peak": None,
+                "ttft_ms": None,
+                "tpot_ms": None,
+                "start": None,
+                "end": None,
+                "native_report": None,
+                **asdict(stop),
+            }
+        )
+        self.save("running")
 
     def upper_bound_passed(self):
         return sum(r["passed"] and r["client_batch_size"] == self.cfg.max_batch_size for r in self.rows) == 2
@@ -128,13 +157,21 @@ class Report:
             f"{cfg.search} · client BS {cfg.min_batch_size}–{cfg.max_batch_size} · sampling {cfg.interval_ms} ms"
         )
         header = "Prefill  Decode" if cfg.pd_split else "Running"
-        print(f"Client BS  Run  {header}  Waiting   TTFT(ms)   TPOT(ms)  Result")
+        print(f"Client BS  Run  Requests  {header}  Waiting   TTFT(ms)   TPOT(ms)  Result")
         for row in self.rows:
+            label = f"{row['client_batch_size']:>9}  {row['attempt']:>3}"
+            if row["early_stopped"]:
+                print(
+                    f"{label}  {row['completed_requests']}/{row['requests']}  FAIL · 提前停止 · "
+                    f"{row['metric']} ({row['statistic']}) 下界 {row['lower_bound_ms']:g} ms > {row['limit_ms']:g} ms"
+                )
+                continue
             prefill = f"{row['prefill_running_peak']:>7} " if cfg.pd_split else ""
             print(
-                f"{row['client_batch_size']:>9}  {row['attempt']:>3}  {prefill}{row['running_peak']:>7}"
+                f"{label}  {row['requests']:>8}  {prefill}{row['running_peak']:>7}"
                 f"  {row['waiting_peak']:>7}  {row['ttft_ms']:>9.4f}  {row['tpot_ms']:>9.4f}"
                 f"  {'PASS' if row['passed'] else 'FAIL'}"
+                f"{' · 快速复测' if row['quick_confirm'] else ''}"
             )
         if winner:
             print(f"\nMaximum observed running batch size = {winner[1]}")

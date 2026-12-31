@@ -49,6 +49,21 @@ def _load_times(db: sqlite3.Connection, key: int) -> np.ndarray:
     return np.load(io.BytesIO(row[0]), allow_pickle=False)
 
 
+def validated_times(raw, index: int, *, single_token: bool) -> np.ndarray:
+    times = np.asarray(raw)
+    if (
+        times.ndim != 1
+        or times.size < (2 if single_token else 3)
+        or times.dtype.kind not in "fiu"
+        or not np.isfinite(times).all()
+        or (times[1:] < times[:-1]).any()
+        or times[0] >= times[1]
+        or (not single_token and times[1] >= times[-1])
+    ):
+        raise ValueError(f"Invalid time_points for request {index}")
+    return times
+
+
 def _window(details: Path, requests: int, single_token: bool) -> tuple[float, float]:
     # Each worker can have its own SQLite store. Resolve only the referenced
     # time arrays, leaving prompts and generated text out of memory.
@@ -83,17 +98,7 @@ def _window(details: Path, requests: int, single_token: bool) -> tuple[float, fl
                     databases[name] = stack.enter_context(closing(db))
                 raw = _load_times(databases[name], key)
 
-            times = np.asarray(raw)
-            if (
-                times.ndim != 1
-                or times.size < (2 if single_token else 3)
-                or times.dtype.kind not in "fiu"
-                or not np.isfinite(times).all()
-                or (times[1:] < times[:-1]).any()
-                or times[0] >= times[1]
-                or (not single_token and times[1] >= times[-1])
-            ):
-                raise ValueError(f"Invalid time_points for request {index}")
+            times = validated_times(raw, index, single_token=single_token)
             start = min(start, float(times[0]))
             end = max(end, float(times[-1]))
     if len(seen) != requests:

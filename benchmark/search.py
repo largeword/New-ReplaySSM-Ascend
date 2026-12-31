@@ -36,9 +36,12 @@ def search(
     def probe(size: int, confirm: bool = False) -> bool:
         if size not in peaks:
             peaks[size] = measure(size)
+        # Once a trial misses, this batch cannot qualify even with a repeat.
+        if not peaks[size]:
+            return False
         if confirm and size not in repeated:
             repeat = measure(size)
-            peaks[size] = max(peaks[size], repeat) if peaks[size] and repeat else 0
+            peaks[size] = max(peaks[size], repeat) if repeat else 0
             repeated.add(size)
         return peaks[size] > 0
 
@@ -46,7 +49,7 @@ def search(
         """Largest passing client batch, or min_batch - 1 if none passed."""
         if mode == "full":
             for size in range(high, min_batch - 1, -1):
-                if peaks[size] and probe(size, confirm):
+                if probe(size, confirm):
                     return size
             return min_batch - 1
 
@@ -57,7 +60,7 @@ def search(
             # Halve until a size passes, then bisect the bracket. A custom
             # minimum clamps the next probe without changing the halving rate.
             mid = max(min_batch, high // 2) if low < min_batch else (low + high) // 2
-            if probe(mid) and (not confirm or probe(mid, confirm=True)):
+            if probe(mid, confirm):
                 low = mid
             else:
                 high = mid
@@ -68,20 +71,17 @@ def search(
             probe(size)
 
     limit = boundary(max_batch)
-    if limit < max_batch:
-        probe(limit + 1, confirm=True)
     if limit < min_batch:
         return None
     if not probe(limit, confirm=True):
         if limit == min_batch:
             return None
         # Reuse the cached miss as the upper bound and confirm every lower candidate.
-        limit = boundary(limit, confirm=True)
-        probe(limit + 1, confirm=True)
+        boundary(limit, confirm=True)
 
     # A smaller client batch may have achieved a larger running peak. Confirm
     # the best observed candidate even if it lies away from the latency boundary.
     for size in sorted(peaks, key=lambda b: (-peaks[b], b)):
-        if peaks[size] and probe(size, confirm=True):
+        if probe(size, confirm=True):
             return size, peaks[size]
     return None

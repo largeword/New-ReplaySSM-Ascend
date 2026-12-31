@@ -75,10 +75,27 @@ class Settings:
     max_batch_size: int | None = None  # 未指定上限时融合 64，分离 32
     interval_ms: int = 100
     cooldown: float = 5.0
+    early_stop: bool = True  # 复测中确定时延必定超限时提前结束
+    quick_confirm: bool = False  # 首轮平均时延均留有至少 10% 余量时，可缩短无公共前缀的合成数据复测
 
     @property
     def searching(self) -> bool:
         return self.ttft_ms is not None
+
+    def confirmation_count(self, batch: int, count: int, ttft_ms: float, tpot_ms: float) -> int:
+        """按首轮结果决定复测的正式请求数，保留至少两批请求且不超过首轮总数。"""
+        if (
+            self.quick_confirm
+            and self.ttft_ms is not None
+            and self.tpot_ms is not None
+            and self.dataset_type == "synthetic"
+            and self.prefix_len == 0
+            and self.ttft_stat == self.tpot_stat == "Average"
+            and 0 <= ttft_ms <= 0.9 * self.ttft_ms
+            and 0 <= tpot_ms <= 0.9 * self.tpot_ms
+        ):
+            return min(count, max(2 * batch, (count + 1) // 2, self.num_warmups))
+        return count
 
     @property
     def base_url(self) -> str:

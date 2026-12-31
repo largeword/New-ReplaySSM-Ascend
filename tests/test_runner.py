@@ -256,7 +256,7 @@ def test_full_search_reuses_snapshot_across_concurrencies(tmp_path, monkeypatch)
         def save(self, path):
             pass
 
-        def preflight(self):
+        def preflight(self, *, wait_for_idle=False):
             pass
 
         def summarize(self, start, end):
@@ -302,8 +302,20 @@ def test_cli_error_is_visible_even_during_warmup(tmp_path, capsys):
     assert message in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("limits", [[], ["--ttft-ms", "1000", "--tpot-ms", "15"]])
-def test_default_uses_only_formal_requests_for_reference_cli(tmp_path, monkeypatch, limits):
+LIMITS = ["--ttft-ms", "1000", "--tpot-ms", "15"]
+
+
+@pytest.mark.parametrize(
+    "limits, counts",
+    [
+        ([], [120]),
+        (["--repeat", "2"], [120, 120]),
+        (LIMITS, [120, 120]),
+        (LIMITS + ["--no-early-stop"], [120, 120]),
+        (LIMITS + ["--quick-confirm"], [120, 64]),
+    ],
+)
+def test_formal_requests_for_reference_cli(tmp_path, monkeypatch, limits, counts):
     from unittest.mock import MagicMock
 
     from aisbench_test import parse_args
@@ -346,10 +358,16 @@ def test_default_uses_only_formal_requests_for_reference_cli(tmp_path, monkeypat
     def execute(cmd, work, host, *, tokenid, warmup, **kwargs):
         assert not warmup and work.name == "aisbench"
         assert cmd[cmd.index("--num-warmups") + 1] == "0"
-        assert cmd[cmd.index("--num-prompts") + 1] == "120"
+        count = counts[len(batches)]
+        monitor = kwargs["monitor"]
+        if cfg.searching and batches and cfg.early_stop:
+            assert monitor.count == count
+        else:
+            assert monitor is None
+        assert cmd[cmd.index("--num-prompts") + 1] == str(count)
         assert cmd[cmd.index("--max-out-len") + 1] == "100"
         assert cmd[cmd.index("--models") + 1] == "vllm_api_stream_chat"
-        assert tokenid == {"RequestCount": 120, "TokenIdConfig": {"RequestSize": 3072, "PrefixLen": 0}}
+        assert tokenid == {"RequestCount": count, "TokenIdConfig": {"RequestSize": 3072, "PrefixLen": 0}}
         runner.write_tokenid_config(work, tokenid, authenticated=False)
         settings = Path(cmd[cmd.index("--config-dir") + 1]) / "datasets/replay_tokenid.py"
         assert "synthetic_gen_tokenid" in settings.read_text()
@@ -359,4 +377,6 @@ def test_default_uses_only_formal_requests_for_reference_cli(tmp_path, monkeypat
     assert runner.run(cfg) == 0
     summary = json.loads(next(tmp_path.rglob("summary.json")).read_text())
     assert len(batches) == len(summary["rounds"])
-    assert batches == ([32, 32] if limits else [32])
+    assert batches == [32] * len(counts)
+    assert [row["requests"] for row in summary["rounds"]] == counts
+    assert [row["quick_confirm"] for row in summary["rounds"]] == [n < 120 for n in counts]

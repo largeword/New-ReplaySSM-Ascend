@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
@@ -19,10 +20,11 @@ from urllib.parse import urlsplit
 
 from config import Settings
 
+from .confirmation import ConfirmationMonitor, EarlyStop
 from .datasets import SOURCE, prepare
 from .legacy import append_legacy
 from .metrics import Sampler, cache_delta, cache_snapshot, check_model, print_cache
-from .native import read_result
+from .native import Result, read_result
 from .report import Report, write_json
 from .search import search
 
@@ -62,6 +64,39 @@ def _redact(chunks: Iterable[bytes], secret: bytes) -> Iterator[bytes]:
         yield pending
 
 
+def _output(process, monitor: ConfirmationMonitor | None, interactive: bool) -> Iterator[bytes]:
+    pipe = process.stdout
+    if monitor is None:
+        yield from iter(lambda: pipe.read1(65536), b"") if interactive else iter(pipe)
+        return
+
+    # Check the local files even when the CLI is silent or drawing an unterminated bar.
+    pending = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(pipe, selectors.EVENT_READ)
+        deadline = time.monotonic() + 0.25
+        while True:
+            if time.monotonic() >= deadline:
+                if process.poll() is None:
+                    monitor.check()
+                deadline = time.monotonic() + 0.25
+            if not selector.select(max(0, deadline - time.monotonic())):
+                continue
+            chunk = pipe.read1(65536)
+            if not chunk:
+                if pending:
+                    yield pending
+                return
+            if interactive:
+                yield chunk
+            else:
+                # Redirected output still goes through the per-line ANSI filter.
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                for line in lines:
+                    yield line + b"\n"
+
+
 def execute(
     command: list[str],
     work: Path,
@@ -72,6 +107,7 @@ def execute(
     api_key: str = "",
     output: Path | None = None,
     tokenid: dict | None = None,
+    monitor: ConfirmationMonitor | None = None,
 ) -> None:
     work.mkdir(parents=True, exist_ok=False)
     log_path = work / "aisbench.log"
@@ -117,9 +153,8 @@ def execute(
         )
         try:
             sys.stdout.flush()
-            with process.stdout as pipe:
-                # Native tqdm redraws with carriage returns, often without a newline.
-                chunks = iter(lambda: pipe.read1(65536), b"") if interactive else iter(pipe)
+            with process.stdout:
+                chunks = _output(process, monitor, interactive)
                 for raw in _redact(chunks, api_key.encode()):
                     combined.write(raw)
                     combined.flush()
@@ -210,11 +245,12 @@ def run(cfg: Settings) -> int:
         }
     report = Report(cfg, ROOT, SOURCE, endpoints)
     attempts = Counter()
+    first_pass: dict[int, Result] = {}
 
     def snapshot():
         return cache_snapshot(endpoints, cfg.model_name, cfg.pod_info, cfg.api_key)
 
-    def invoke(work, stage, size, count, source, *, warmup, salt=None):
+    def invoke(work, stage, size, count, source, *, warmup, salt=None, monitor=None):
         native = not warmup and not stage.prefix_test and stage.warmup_mode == "native"
         args = command(stage, work, size, count, stage.num_warmups if native else 0, salt=salt)
         tokenid = None
@@ -233,6 +269,7 @@ def run(cfg: Settings) -> int:
             api_key=stage.api_key,
             output=report.directory,
             tokenid=tokenid,
+            monitor=monitor,
         )
         after = snapshot()
         delta = cache_delta(before, after)
@@ -255,11 +292,18 @@ def run(cfg: Settings) -> int:
         attempts[batch] += 1
         trial = report.directory / f"bs_{batch}_run_{attempts[batch]}"
         trial.mkdir()
-        count = data.count if data else (cfg.num_prompts or 4 * batch)
+        full_count = data.count if data else (cfg.num_prompts or 4 * batch)
+        count = full_count
+        monitor = None
+        if cfg.searching and attempts[batch] == 2:
+            first = first_pass[batch]
+            count = cfg.confirmation_count(batch, full_count, first.ttft_ms, first.tpot_ms)
+            if cfg.early_stop:
+                monitor = ConfirmationMonitor(trial / "aisbench", cfg, count)
         source = data.full if data else None
         title = f"[BS {batch} · 第 {attempts[batch]} 轮]"
         sampler = Sampler(endpoints, cfg.model_name, cfg.interval_ms, cfg.api_key)
-        sampler.preflight()
+        sampler.preflight(wait_for_idle=bool(report.rows and report.rows[-1]["early_stopped"]))
         salt = None
         if cfg.prefix_test:
             n = data.warmup_count
@@ -276,10 +320,23 @@ def run(cfg: Settings) -> int:
             print(f"{title} 独立预热 {n} 条", flush=True)
             invoke(trial / "warmup", cfg, min(batch, n), n, source, warmup=True)
             sampler.preflight()
-        print(f"{title} 正式压测 {count} 条，日志 {trial / 'aisbench/aisbench.log'}", flush=True)
+        quick = count < full_count
+        phase = f"快速复测 {count}/{full_count}" if quick else f"正式压测 {count}"
+        print(f"{title} {phase} 条，日志 {trial / 'aisbench/aisbench.log'}", flush=True)
         try:
             with sampler:
-                result, cache = invoke(trial / "aisbench", cfg, batch, count, source, warmup=False, salt=salt)
+                result, cache = invoke(
+                    trial / "aisbench", cfg, batch, count, source, warmup=False, salt=salt, monitor=monitor
+                )
+        except EarlyStop as stop:
+            report.record_stop(batch, count, stop, quick=quick)
+            print(
+                f"\n{title} 提前停止 · FAIL · 已确认 {stop.completed_requests}/{count} 条，"
+                f"{stop.metric} ({stop.statistic}) 全程下界 {stop.lower_bound_ms:g} ms"
+                f" > {stop.limit_ms:g} ms，保留部分日志，未生成完整报告。",
+                flush=True,
+            )
+            return None
         finally:
             sampler.save(trial / "metrics.jsonl")
         try:
@@ -294,7 +351,9 @@ def run(cfg: Settings) -> int:
                 counters = cache[role][tier]
                 for metric in ("queries", "hits", "hit_rate"):
                     values[f"{name}_{metric}"] = counters[metric] if counters else None
-        peak = report.record(batch, attempts[batch], count, result, stats)
+        peak = report.record(batch, attempts[batch], count, result, stats, quick=quick)
+        if cfg.searching and peak and attempts[batch] == 1:
+            first_pass[batch] = result
         append_legacy(
             report.directory / "aisbench_result.csv",
             result,

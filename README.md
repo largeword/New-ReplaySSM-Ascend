@@ -118,13 +118,37 @@ python3 aisbench_test.py --dataset_type prefix_cache --prefix_test \
 - `Client BS` 是客户端的最大在途请求数。`Running` 取正式请求窗口内 `vllm:num_requests_running` 的采样峰值，同一时刻各引擎求和。`Waiting` 单列排队峰值。融合运行数包含预填充和解码，分离以 Decode 峰值排名，同时列出 Prefill 峰值。采样间隔默认 100 毫秒，短时峰值可能落在两个样本之间。若提示缺少有效运行样本，可减小 `--interval-ms` 或增加请求数。
 - 前缀命中率按阶段前后的计数器差值计算。每个节点按引擎分别计算本地 HBM 和外部缓存的命中与查询词元数，再按角色汇总。`POD_INFO` 可配置多个 `主机:端口`，覆盖融合或 Prefill 的缓存统计地址。`N/A` 表示缺少有效数据、计数器重置或没有查询。
 
+### 复测和提前停止
+
+首轮按该档配置的请求数跑完，超限的并发直接淘汰。搜索会复测可能入选的达标档，避免一次偶然的低时延决定结果。获选需要两轮都达标。固定并发的 `--repeat` 始终执行完整轮次。
+
+默认只在**复测已经不可能达标**时提前停止。脚本从 AISBench 本地临时文件读取已完成的正式请求，把其余请求的时延全部按零计算。如果 TTFT 或 TPOT 选定统计列的全程下界仍高于上限，就停止本轮客户端并继续搜索，vLLM 服务保持运行。比如计划复测 120 条，平均 TPOT 上限为 15 毫秒，前 80 条平均 24 毫秒，即使后 40 条时延全为零，最终平均值仍至少为 16 毫秒。
+
+- 临时明细不可用或格式不兼容时，等待原生报告。`--no-early-stop` 可关闭复测中的提前停止。首轮超限的档位仍只测一次。
+- 提前停止时，`summary.json` 和 `summary.csv` 会标记 `early_stopped` 并记录已读请求数 `completed_requests`、计划请求数 `requests`、超限指标和时延下界。已发出但尚未写入明细的请求不计入已读条数。该轮保留日志和采样文件，完整时延、运行峰值和原生报告路径留空，`aisbench_result.csv` 只收录跑完的轮次。
+- 早停检查只读本地文件。若取消后还有在途请求，下一档启动前最多额外等 5 秒，确认后端空闲后再测。
+
+### 可选的快速复测
+
+加 `--quick-confirm` 可以缩短首轮明显达标的复测。仅适用于无公共前缀的合成数据，要求两项均选择 `Average`，且首轮两项都不超过各自上限的 90%。其余情况保持完整复测。复测取首轮请求数的一半（向上取整）、并发的两倍和普通预热数三者的最大值，最多取首轮请求数。
+
+```bash
+python3 aisbench_test.py --dataset none --input_len 3072 --output_len 100 \
+  --data_num 120 --concurrency 32 --request_rate 0 \
+  --ttft-ms 1000 --tpot-ms 15 --quick-confirm
+```
+
+例如并发 32 时，首轮发送 120 条。若平均 TTFT 不超过 900 毫秒且平均 TPOT 不超过 13.5 毫秒，复测计划发送 64 条。终端和汇总文件会标出快速复测，原生报告按实际请求数统计。缩短复测会减少样本，可能漏掉偶发慢请求。需要同样样本量时保留默认设置。
+
+### 终端和日志
+
 交互终端实时显示 AISBench 原生日志、动态进度条和结果表。标准输出重定向到文件或管道时保留普通日志和表格，去掉进度条刷新和光标控制字符。分轮日志和合并日志保留原始输出，密钥会被遮盖。
 
 结果位于 `artifacts/pd_fusion/` 或 `artifacts/pd_split/` 下按时间戳和压测提交编号命名的目录，`--work-dir` 可更换根目录。按 Ctrl+C 只停止压测，保留正在运行的服务和已有结果。
 
 | 文件 | 内容 |
 | --- | --- |
-| `aisbench_result.csv` | 每轮正式请求一行，保留原工具列名。`--npu_num` 用于把总吞吐折算为单卡吞吐，默认 1 |
+| `aisbench_result.csv` | 每个完整轮次一行，保留原工具列名。`--npu_num` 用于把总吞吐折算为单卡吞吐，默认 1 |
 | `aisbench.log`、`aisbench_all.log` | 最近阶段日志及本次所有阶段的合并日志 |
 | `config.json`、`summary.json`、`summary.csv` | 生效配置、各轮统计和搜索结果。`max_running_batch_size` 是最大实测运行峰值，`client_batch_size` 是对应的客户端并发 |
 | `bs_<并发>_run_<轮次>/` | 采样明细 `metrics.jsonl`、原生报告和请求明细。各阶段的 `cache.json` 记录缓存统计 |
@@ -145,4 +169,7 @@ python3 tests/native_smoke.py --warmup-mode isolated
 python3 tests/native_smoke.py --pd-split --warmup-mode native
 python3 tests/native_smoke.py --gsm8k
 python3 tests/native_smoke.py --fixed
+python3 tests/native_smoke.py --early-stop
+python3 tests/native_smoke.py --pd-split --early-stop
+python3 tests/native_smoke.py --quick-confirm
 ```

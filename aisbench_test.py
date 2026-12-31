@@ -116,6 +116,8 @@ def validate_dataset(cfg: Settings) -> None:
 def validate(cfg: Settings) -> Settings:
     if (cfg.ttft_ms is None) != (cfg.tpot_ms is None):
         raise ValueError("请同时设置 TTFT 和 TPOT 两个时延上限")
+    if cfg.quick_confirm and not cfg.searching:
+        raise ValueError("--quick-confirm 仅用于自动搜索，请同时设置 --ttft-ms 和 --tpot-ms")
     if not cfg.searching and cfg.concurrency is None:
         raise ValueError("请指定固定并发 --concurrency 或同时提供 --ttft-ms 和 --tpot-ms")
     if cfg.searching:
@@ -241,6 +243,16 @@ def parse_args(argv=None) -> Settings:
     option("num_warmups", type=int, help="每轮普通预热请求数，默认 0。--prefix_test 单独控制前缀预热")
     option("warmup_mode", choices=("isolated", "native"))
     option("search", choices=("binary", "full"))
+    option(
+        "early_stop",
+        action=argparse.BooleanOptionalAction,
+        help="自动搜索时，复测中确定时延必定超限就提前结束该轮，默认开启",
+    )
+    option(
+        "quick_confirm",
+        action=argparse.BooleanOptionalAction,
+        help="自动搜索时，无公共前缀的合成数据首轮两项平均时延均不超过各自上限的 90%% 才缩短复测",
+    )
     option("test_type", choices=("stream",), help="流式性能测试")
     for name in ("prefix_test", "enable_think", "reset_corpus", "reverse_dataset"):
         option(name, action="store_true")

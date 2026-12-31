@@ -20,6 +20,8 @@ def test_defaults_and_manual_switches():
     assert (fused.min_batch_size, fused.max_batch_size, fused.num_prompts) == (1, 64, None)
     assert (fused.input_len, fused.output_len, fused.prefix_len) == (8192, 1024, 0)
     assert (fused.ttft_stat, fused.tpot_stat) == ("Average", "Average")
+    assert fused.early_stop and not fused.quick_confirm
+    assert fused.confirmation_count(32, 120, 100, 5) == 120
     assert (fused.warmup_mode, fused.search, fused.interval_ms, fused.cooldown) == (
         "isolated",
         "binary",
@@ -34,6 +36,56 @@ def test_defaults_and_manual_switches():
         32,
     )
     assert (split.warmup_mode, split.search) == ("native", "full")
+
+
+def test_confirmation_switches_are_independent(monkeypatch):
+    cfg = cli.parse_args([*LIMITS, "--quick-confirm", "--no-early-stop"])
+    assert not cfg.early_stop and cfg.quick_confirm
+    assert cfg.confirmation_count(32, 120, 900, 27) == 64
+    monkeypatch.setattr(cli, "Settings", lambda: cfg)
+    assert cli.parse_args([]) == cfg
+    override = cli.parse_args(["--early-stop", "--no-quick-confirm"])
+    assert override.early_stop and not override.quick_confirm
+    assert override.confirmation_count(32, 120, 900, 27) == 120
+
+
+@pytest.mark.parametrize(
+    "batch, count, warmups, expected",
+    [(32, 120, 0, 64), (8, 121, 0, 61), (32, 48, 0, 48), (8, 120, 72, 72), (8, 120, 150, 120)],
+)
+def test_quick_confirmation_request_count(batch, count, warmups, expected):
+    cfg = cli.parse_args([*LIMITS, "--quick_confirm", "--num-warmups", str(warmups)])
+    assert cfg.early_stop and cfg.confirmation_count(batch, count, 900, 27) == expected
+    assert cfg.num_warmups == warmups
+
+
+@pytest.mark.parametrize("ttft,tpot", [(900.01, 5), (100, 27.01), (float("nan"), 1), (0, float("inf"))])
+def test_quick_confirmation_requires_margin_on_both_metrics(ttft, tpot):
+    cfg = cli.parse_args([*LIMITS, "--quick-confirm"])
+    assert cfg.confirmation_count(32, 120, ttft, tpot) == 120
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--ttft-stat", "P99"],
+        ["--tpot-stat", "Max"],
+        ["--prefix-len", "64"],
+        ["--dataset-type", "normal"],
+        ["--dataset-type", "prefix_cache", "--prefix-test"],
+        ["--dataset", "full.jsonl"],
+    ],
+)
+def test_quick_confirmation_preserves_full_workload_for_other_profiles(extra):
+    cfg = cli.parse_args([*LIMITS, "--quick-confirm", *extra])
+    assert cfg.confirmation_count(32, 120, 100, 5) == 120
+
+
+def test_quick_confirmation_requires_search():
+    with pytest.raises(SystemExit) as error:
+        cli.parse_args(["--concurrency", "32", "--quick-confirm"])
+    assert error.value.code == 2
+    assert Settings(quick_confirm=True).confirmation_count(32, 120, 100, 5) == 120
 
 
 def test_fused_profile_and_priority(tmp_path, monkeypatch):
