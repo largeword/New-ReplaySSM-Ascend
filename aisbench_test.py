@@ -47,6 +47,13 @@ def ratio(value: str) -> float:
     return float(value[:-1]) / 100 if value.endswith("%") else float(value)
 
 
+def _dataset_file(value: str | Path | None) -> Path | None:
+    # Interpret the reference tool's sentinel before Path turns "./none" into "none".
+    if value is None or str(value).strip().casefold() in ("", "none"):
+        return None
+    return Path(value).expanduser().resolve()
+
+
 def validate_dataset(cfg: Settings) -> None:
     if cfg.dataset_type not in ("synthetic", "normal", "prefix_cache"):
         raise ValueError("数据集类型无效")
@@ -167,6 +174,7 @@ def validate(cfg: Settings) -> Settings:
             or parsed.port == 0
         ):
             raise ValueError("URL 应为 HTTP(S) 服务根地址，不含认证信息和查询参数")
+    cfg = replace(cfg, dataset=_dataset_file(cfg.dataset), dataset_prefix=_dataset_file(cfg.dataset_prefix))
     if cfg.dataset and cfg.dataset_type == "synthetic":
         cfg = replace(cfg, dataset_type="normal")
     validate_dataset(cfg)
@@ -176,7 +184,7 @@ def validate(cfg: Settings) -> Settings:
         max_batch_size=upper,
         **{
             key: Path(value).expanduser().resolve()
-            for key in ("path", "work_dir", "dataset_path", "dataset", "dataset_prefix")
+            for key in ("path", "work_dir", "dataset_path")
             if (value := getattr(cfg, key)) is not None
         },
     )
@@ -227,8 +235,8 @@ def parse_args(argv=None) -> Settings:
     option("work_dir", "output_dir", "output-dir", type=Path, help="结果根目录")
     option("dataset_path", type=Path, help="GSM8K 语料使用记录目录")
     option("dataset_type", choices=("synthetic", "normal", "prefix_cache"), help="默认使用 AISBench 合成数据")
-    option("dataset", type=Path, help="外部 GSM8K JSONL")
-    option("dataset_prefix", type=Path, help="外部预热 JSONL")
+    option("dataset", help="外部 GSM8K JSONL，none 等同于省略")
+    option("dataset_prefix", help="外部预热 JSONL，none 等同于省略")
     option("repeat_rate", type=ratio, help="共享比例，如 0.5 或 50%%")
     option("prefix_mode", choices=("per_tier", "shared"))
     option("warmup_mode", choices=("isolated", "native"))

@@ -202,3 +202,46 @@ def test_prefix_seed_and_configure_by_editing_settings(monkeypatch):
     assert cli.parse_args(["--host_port", "1020"]).base_url == "http://127.0.0.1:1020"
     assert cli.parse_args(LIMITS).max_batch_size == 8
     assert cli.parse_args([*LIMITS, "--max_batch_size", "32"]).max_batch_size == 32
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--concurrency", "2"],
+        [*LIMITS, "--dataset_type", "normal"],
+        [*LIMITS, "--dataset_type", "prefix_cache", "--prefix_test", "--repeat_rate", "0.5"],
+    ],
+)
+def test_reference_none_is_omitted_before_dataset_selection(args):
+    expected = cli.parse_args(args)
+    assert cli.parse_args([*args, "--dataset", "none", "--dataset_prefix", "none"]) == expected
+    assert cli.parse_args([*args, "--dataset", "None", "--dataset-prefix", " NONE "]) == expected
+
+
+def test_none_in_config_and_cli_override(monkeypatch):
+    defaults = Settings(concurrency=2, dataset=Path("none"), dataset_prefix="none")
+    monkeypatch.setattr(cli, "Settings", lambda: defaults)
+    cfg = cli.parse_args([])
+    assert cfg.dataset is cfg.dataset_prefix is None and cfg.dataset_type == "synthetic"
+    monkeypatch.setattr(cli, "Settings", lambda: Settings(concurrency=2, dataset=Path("full.jsonl")))
+    assert cli.parse_args(["--dataset", "none"]).dataset is None
+
+
+def test_real_dataset_named_none_and_missing_external_prefix(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for path in ("./none", str(tmp_path / "none")):
+        cfg = cli.parse_args([*LIMITS, "--dataset", path, "--dataset_prefix", "none"])
+        assert cfg.dataset == tmp_path / "none" and cfg.dataset_prefix is None
+    with pytest.raises(SystemExit):
+        cli.parse_args(
+            [
+                *LIMITS,
+                "--dataset_type",
+                "prefix_cache",
+                "--prefix_test",
+                "--dataset",
+                "full.jsonl",
+                "--dataset_prefix",
+                "none",
+            ]
+        )

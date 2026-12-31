@@ -75,6 +75,8 @@ python3 aisbench_test.py --config ../new_replayssm_ascend/configs/target_pd_spli
 | 自动生成的 GSM8K | `--dataset_type normal` 或 `prefix_cache` | 并发上限 × 4，所有档位复用同一份数据 |
 | 外部 JSONL | `--dataset /path/to/full.jsonl` | 全部有效行，每行的 `question` 必须是非空字符串 |
 
+沿用原工具命令时，`--dataset none` 和 `--dataset_prefix none` 等同于省略对应参数。省略 `--dataset_type` 时默认使用合成数据，显式指定 `normal` 或 `prefix_cache` 时自动生成 GSM8K 数据。若使用外部正式数据并开启 `--prefix_test`，请用 `--dataset_prefix` 指定实际的预热文件。
+
 `--data_num` 与 `--num-prompts` 等价，指定时必须覆盖并发上限。输入和输出默认分别为 8192 和 1024 个词元。合成数据的 `--prefix-len` 默认 0，计入输入长度。实际词元数以 AISBench 原生报告为准。脚本仅做流式压测，支持 `--test_type stream`。模型支持思考模式时可加 `--enable_think`。固定并发可用 `--output_len 1` 测首词元，此时 TPOT 无法计算。搜索至少需要两个输出词元。
 
 普通预热默认每轮 1 条，`--num-warmups 0` 可关闭。默认 `--warmup-mode isolated` 单独运行预热，使用不同的 `cache_salt` 隔离预热和正式请求。`--warmup-mode native` 沿用 AISBench 原生预热，部分正式请求可能复用缓存。原生预热与正式请求在同一进程运行，缓存计数包含两者，运行峰值仍仅取正式窗口。
