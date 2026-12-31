@@ -1,4 +1,4 @@
-"""Exercise the plugin against the pinned Ascend sources without an NPU runtime."""
+"""Exercise runtime compatibility against Ascend sources without an NPU runtime."""
 
 import ast
 import importlib
@@ -15,26 +15,27 @@ import torch
 from replayssm_ascend import plugin
 from replayssm_ascend.integration.model import validate_deferred
 
+ASCEND_COMMIT = "8c12664c734311932338b40358ce8237efa27ae3"
+
 
 def release_tree(dest):
     repo = Path(__file__).resolve().parents[2] / "reference/vllm-ascend"
     if not (repo / ".git").exists():
         pytest.skip("requires reference/vllm-ascend for source compatibility checks")
     root = dest / "vllm_ascend"
-    for rel in (*plugin.DIGESTS, "config_utils.py"):
+    targets = (name.removeprefix("vllm_ascend.").replace(".", "/") + ".py" for name in plugin._HOOKS)
+    for rel in (*targets, "attention/gdn.py", "config_utils.py"):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = subprocess.check_output(["git", "-C", repo, "show", f"{plugin.ASCEND_COMMIT}:vllm_ascend/{rel}"])
+        content = subprocess.check_output(["git", "-C", repo, "show", f"{ASCEND_COMMIT}:vllm_ascend/{rel}"])
         path.write_bytes(content)
     (root / "__init__.py").touch()
     return root
 
 
-def test_release_surface_and_drift(tmp_path):
+def test_reference_gdn_exports(tmp_path):
     root = release_tree(tmp_path)
     plugin.verify_release(root)
-    for key in plugin._HOOKS:
-        assert "/".join(key.split(".")[1:]) + ".py" in plugin.DIGESTS
     pinned = ast.parse((root / "attention/gdn.py").read_text())
     names = {n.name for n in pinned.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
     names.update(a.asname or a.name for n in pinned.body if isinstance(n, ast.ImportFrom) for a in n.names)
@@ -42,8 +43,20 @@ def test_release_surface_and_drift(tmp_path):
     for node in local.body:
         if isinstance(node, ast.ImportFrom) and node.module == "vllm_ascend.attention.gdn":
             assert {a.name for a in node.names} <= names
-    (root / "attention/gdn.py").write_text("# wrong version")
-    with pytest.raises(RuntimeError, match="Incompatible Ascend module"):
+
+
+def test_only_split_requires_mooncake(monkeypatch, tmp_path):
+    root = release_tree(tmp_path)
+    plugin._module_path(root, plugin._MOONCAKE).unlink()
+    monkeypatch.setenv("REPLAYSSM_ROLE", "fused")
+    plugin.verify_release(root)
+    assert plugin._MOONCAKE not in plugin._Finder(root).hooks
+    for role in ("prefill", "decode"):
+        monkeypatch.setenv("REPLAYSSM_ROLE", role)
+        with pytest.raises(RuntimeError, match="mooncake.base_worker"):
+            plugin.verify_release(root)
+    (root / "ascend_config.py").unlink()
+    with pytest.raises(RuntimeError, match="missing hook target .*ascend_config.py"):
         plugin.verify_release(root)
 
 
@@ -59,12 +72,17 @@ def setup_release(monkeypatch, tmp_path, name):
         del sys.modules[key]
 
 
-def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("changed", [False, True])
+def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path, changed):
     """The real Ascend dataclass rejects extension keys without the launch hook."""
     from pydantic import ValidationError
 
     name = "vllm_ascend.ascend_config"
     setup_release(monkeypatch, tmp_path, name)
+    if changed:
+        path = tmp_path / "vllm_ascend/ascend_config.py"
+        with path.open("a") as file:
+            file.write("\n# Local build\nEXTRA_CONFIG = True\n")
     hw = NS(
         DeviceAdaptorFamily=NS(FP8_OPTIMIZED=1),
         HardwareCapability=NS(NPUGRAPH_EX=0),
@@ -88,6 +106,50 @@ def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path):
         cls(**settings, unrelated_key=True)
     with pytest.raises(ValueError, match="conflicts"):
         cls(sparse_kv_offload_config=None, replayssm_config={"defer_flush": False})
+
+
+@pytest.mark.parametrize(
+    "module,source,missing",
+    [
+        ("ascend_config", "class RenamedConfig: pass", "AscendConfig"),
+        ("models.qwen_gdn_recoverssm", "def _uses_gdn_recoverssm(config, required): pass", "required"),
+        ("models.qwen_gdn_recoverssm", "def _uses_gdn_recoverssm(config): pass", "gdn_mamba_state_shape_from_config"),
+    ],
+)
+def test_report_incompatible_interface_on_import(monkeypatch, tmp_path, module, source, missing):
+    name = f"vllm_ascend.{module}"
+    setup_release(monkeypatch, tmp_path, name)
+    plugin._module_path(tmp_path / "vllm_ascend", name).write_text(source)
+    plugin.register()
+    with pytest.raises(RuntimeError, match=f"Incompatible Ascend module {name}.*{missing}"):
+        importlib.import_module(name)
+
+
+def test_optional_parameters_and_inherited_methods_are_compatible():
+    class Base:
+        def initialize_kv_cache(self, config, tables, *, extra=False):
+            pass
+
+    class Worker(Base):
+        def _ensure_align_ctx(self, config, groups, tables):
+            pass
+
+    mod = ModuleType("vllm_ascend.worker.v2.model_states.mamba_hybrid")
+    mod.AscendMambaHybridModelState = Worker
+    plugin.verify_module(mod)
+
+
+def test_gdn_requires_checkpoint_and_attention_fence_interfaces():
+    gdn = ModuleType("vllm_ascend.attention.gdn")
+    gdn.ensure_gdn_checkpoint_workspace = lambda layer, qkv: None
+    gdn.run_gdn_checkpoint_prefill = lambda *args: None
+    with pytest.raises(RuntimeError, match="attention.gdn.*record_attention_compute_start"):
+        plugin.verify_module(gdn)
+    gdn.record_attention_compute_start = lambda: None
+    plugin.verify_module(gdn)
+    gdn.run_gdn_checkpoint_prefill = lambda layer, metadata: None
+    with pytest.raises(RuntimeError, match="run_gdn_checkpoint_prefill.*9 positional arguments"):
+        plugin.verify_module(gdn)
 
 
 @pytest.mark.parametrize("already_imported", [True, False])

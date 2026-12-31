@@ -50,7 +50,9 @@ time.sleep(30)
     for role in ROLES:
         path = directory / f"{role}.log"
         assert str(path) in output.out
-        assert path.read_text().splitlines() == [role, f"{role} stderr"]
+        header, *lines = path.read_text().splitlines()
+        assert header.startswith("[replayssm] commit=")
+        assert lines == [role, f"{role} stderr"]
     with (tmp_path / "worker").open() as handle:
         deadline = time.monotonic() + 5
         while True:

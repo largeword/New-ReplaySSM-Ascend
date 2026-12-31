@@ -377,8 +377,11 @@ def test_foreground_registration_and_exit_status(monkeypatch):
         assert sys.argv == ["vllm", *plan["vllm_argv"]]
         return 12
 
-    def exec_candidate(executable, argv, env):
-        assert executable == sys.executable
+    def supervise(commands, log_root, *, banner):
+        assert set(commands) == {"fused"}
+        assert log_root is None
+        assert json.loads(banner.removeprefix("[replayssm] ")) == plan
+        argv, env = commands["fused"]
         assert argv == [sys.executable, "-u", "-m", "replayssm_ascend._candidate", *plan["vllm_argv"]]
         assert "_REPLAYSSM_ASCEND_LAUNCH" not in env
         with patch.dict(os.environ, env, clear=True):
@@ -386,7 +389,7 @@ def test_foreground_registration_and_exit_status(monkeypatch):
             assert "_REPLAYSSM_ASCEND_LAUNCH" not in os.environ
             return result
 
-    monkeypatch.setattr(serve.os, "execve", exec_candidate)
+    monkeypatch.setattr(serve, "run_services", supervise)
     monkeypatch.setitem(sys.modules, "vllm.entrypoints.cli.main", SimpleNamespace(main=cli))
     with patch.dict(os.environ, REPLAYSSM_VARIANT="candidate", _REPLAYSSM_ASCEND_LAUNCH="1"):
         assert serve.run_service(plan) == 12

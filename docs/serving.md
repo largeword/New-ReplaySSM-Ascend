@@ -35,6 +35,8 @@ bash scripts/install_serve.sh --additional-config '{"replayssm_config":{"defer_f
 
 只有 `candidate` 启用本项目插件。主进程、EngineCore 和工作进程直接使用当前仓库的源码。主进程在 vLLM 初始化硬件平台前注册 Hook，`spawn` 子进程在导入运行目标前注册，`fork` 子进程继承已有 Hook。启动器按角色隔离 vLLM 与 Triton 缓存。`--plan` 中的 `VLLM_PLUGINS` 无需列出 `replayssm_ascend`，项目启动入口会直接执行注册。
 
+候选模式要求 vLLM 0.34.0。启动时先确认所需的 vLLM-Ascend 模块存在，加载时再检查 Hook 依赖的类、方法和调用参数。仅预填充和解码角色启用 Mooncake 传输检查。遇到 `Incompatible Ascend module` 时，按报错中的模块路径、接口名或缺少的参数排查。可选参数、注释或无关配置的变化不会因文件内容不同而触发报错。接口检查无法验证算子语义和数值结果，部署新版本后仍需执行[冒烟测试](#smoke)。
+
 默认稠密配置省略了 `host`、`dtype`、`mamba_cache_dtype` 和 `mamba_ssm_cache_dtype`。`native` 沿用 vLLM 的默认值，若在配置文件中显式指定则按文件传入。`candidate` 默认监听 `127.0.0.1`，显式传入项目所需的计算和缓存精度。可用 `--plan` 核对生效的 `variant`、`vllm_argv` 和 `env`。
 
 **启动前请确认访问范围。** 默认稠密配置启用 `trust_remote_code`，并将 `allowed_local_media_path` 设为 `/`，允许服务读取其进程有权访问的本地媒体文件。这两项设置在两种模式下均生效。请只加载可信模型，限制客户端访问，并核实实际监听地址。无需本地媒体时可删除该路径设置，或将其收窄到专用目录。
@@ -57,7 +59,9 @@ curl -fsS http://127.0.0.1:1010/v1/completions -H 'Content-Type: application/jso
   -d '{"model":"qwen3.8","prompt":"17 乘以 23 等于多少？","max_tokens":32,"temperature":0}'
 ```
 
-如需复用设备或端口，先在服务终端按 Ctrl+C 停止当前进程。进行对照测试时，使用同一份两个开关都已开启的配置，分别用 `--variant native` 和 `--variant candidate` 启动新进程。
+启动终端实时显示融合服务的标准输出和错误输出，并保存到 `artifacts/logs/pd_fusion/<时间戳>_<短提交号>/fused.log`。如需复用设备或端口，先在服务终端按 Ctrl+C 停止本次启动的服务、EngineCore 和工作进程。进行对照测试时，使用同一份两个开关都已开启的配置，分别用 `--variant native` 和 `--variant candidate` 启动新进程。
+
+融合与分离部署的目录名都包含精确到微秒的启动时间和当前项目 Git 提交号的前 12 位。每份日志首行的 `commit` 是项目完整提交号。候选模式另在插件注册时输出实际加载路径和 vLLM-Ascend 的 `ascend_commit`。启动器直接读取 Git 元数据，无需安装 Git。缺少元数据时使用 `unknown`。提交号反映当前 `HEAD`，不包含未提交的修改。
 
 ## 修改服务配置
 
@@ -96,7 +100,11 @@ bash scripts/install_serve.sh --pd-split
 - `host` 默认是 `127.0.0.1`，同时用于进程监听、代理转发、`IP_ADDRESS` 和 `HCCL_IF_IP`。将 `env.NETWORK_CARD_NAME` 改为本机网卡名后，启动器会同步设置 HCCL、Gloo 和 TP 通信网卡。
 - `env` 保存两端共用的环境变量，`mooncake.prefill.env` 和 `mooncake.decode.env` 分别指定各自的覆盖值。启动器把 `custom_op_lib` 放在两端原有的 `LD_LIBRARY_PATH` 前面。三个子进程均清除大小写形式的 HTTP、HTTPS、FTP 和 ALL 代理变量，父终端环境保持不变。
 - `proxy.script` 指向 vLLM-Ascend 的 `examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`，使用启动器所在的 Python 解释器执行。若文件不存在，启动器会在启动两个后端前报错。客户端统一访问 `proxy.port`，默认值为 1010。
-- 脚本在 `artifacts/logs/pd_split/<时间戳>/` 下创建 `prefill.log`、`decode.log` 和 `proxy.log`。融合日志单独存放在 `artifacts/logs/pd_fusion/<时间戳>/fused.log`。可用 `--log-dir` 指定日志根目录。按 Ctrl+C 或向启动器发送 SIGTERM 可停止本次部署。任一进程提前退出也会触发整组清理。
+- 脚本在 `artifacts/logs/pd_split/<时间戳>_<短提交号>/` 下创建 `prefill.log`、`decode.log` 和 `proxy.log`。终端会打印三个路径并实时显示代理的标准输出和错误输出。预填充和解码服务的常规输出只写入各自的文件。可用 `--log-dir` 指定日志根目录。
+- 使用 `--pd-split` 时，启动器在启动和运行期间持续监控三个服务。任一服务提前退出（包括退出码 0）、记录 `ERROR`、`CRITICAL`、`FATAL` 级别日志或打印 Python 异常栈，都会触发整组清理。即使后台线程报错后服务仍能接受请求，启动器也会停止部署并返回非零状态。
+- 代理有时只在访问日志里记录请求失败。启动器会识别 Uvicorn 访问日志中 `POST /v1/completions` 和 `POST /v1/chat/completions` 的 HTTP 5xx 响应并停止整组服务。普通重试警告、健康检查返回的 503 和客户端请求返回的 4xx 本身不会触发停机。
+- 出错时，终端会标明 `prefill`、`decode` 或 `proxy`，并给出对应日志路径和已知的退出码。P 或 D 的报错会附带日志片段。如果进程直接退出且未输出标准格式的错误，终端会显示该进程的日志末尾。完整日志仍保留在原文件中。
+- 按 Ctrl+C 或向启动器发送 SIGTERM 也会停止本次启动的所有服务和工作进程。启动器向各服务进程组发送 SIGTERM，最多等待 3 秒，随后用 SIGKILL 清理残余进程。等待期间再次按 Ctrl+C 可跳过剩余等待。在支持子进程收养的 Linux 环境中，启动器还会回收另起会话的孤儿进程。
 
 代理的 `/healthcheck` 只显示已登记的服务。请先[检查 P、D 是否就绪并通过代理发起请求](../README.md#pd-split)，再执行直接访问后端的冒烟测试。
 

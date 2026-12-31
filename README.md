@@ -20,7 +20,7 @@
 真机直接使用昇腾环境自带的 Python，无需安装 uv。先加载驱动和 CANN 9.3 环境，确认 Python 3.12 已安装 torch-npu、Triton-Ascend、FLA 和以下两个版本的推理框架。
 
 - vLLM `v0.34.0`，按昇腾构建方式设置 `VLLM_TARGET_DEVICE=empty`。
-- vLLM-Ascend `releases/v0.34.0`，固定提交 `8c12664c734311932338b40358ce8237efa27ae3`，构建目标为 `SOC_VERSION=ascend910_9391`。可以用这个提交中的 `Dockerfile.a3` 准备环境。分离部署还需要 Mooncake。
+- vLLM-Ascend `releases/v0.34.0`，构建目标为 `SOC_VERSION=ascend910_9391`。本项目以提交 `8c12664c7` 为测试基准，允许使用接口兼容的其他提交。可以用该分支的 `Dockerfile.a3` 准备环境。分离部署还需要 Mooncake。
 
 确认模型目录包含 MTP 权重后，直接在仓库中执行下面的启动命令。脚本不调用 pip，不写入 Python 安装目录，也不要求配置 `PYTHONPATH`。它优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `PATH` 中的 `python3` 和 `python`。有多个环境时，可先执行 `export REPLAYSSM_PYTHON=/path/to/ascend-env/bin/python`，指向原生 vLLM 使用的解释器。
 
@@ -53,7 +53,7 @@ bash scripts/install_serve.sh
 
 如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动器](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，向 vLLM 传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`。
 
-融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件仍会检查 vLLM 版本和 [vLLM-Ascend 关键源码文件的哈希值](replayssm_ascend/integration/release.py)。
+融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件检查 vLLM 版本，并在加载模块时核对[实际使用的 vLLM-Ascend 接口](replayssm_ascend/integration/release.py)。注释、格式和无关配置项的变化不会阻止启动。仅分离部署检查 Mooncake 接口。
 
 ### 3. 确认服务已启动
 
@@ -67,7 +67,11 @@ curl -fsS http://127.0.0.1:1010/v1/completions \
     -d '{"model":"qwen3.8","prompt":"请计算 17 乘以 23。","temperature":0,"max_tokens":32}'
 ```
 
-终端会打印融合日志路径 `artifacts/logs/pd_fusion/<时间戳>/fused.log`，可用 `tail -f` 查看该文件。日志中的 `[replayssm]` 行应显示 `"variant": "candidate"`。检查 `ReplaySSM pid=... variant=candidate` 以及首次推测解码时的 `ReplaySSM commit=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
+**融合服务的标准输出和错误输出会实时显示在启动终端**，同时保存到 `artifacts/logs/pd_fusion/<时间戳>_<短提交号>/fused.log`。在启动终端按 Ctrl+C 会停止本次启动的服务、EngineCore 和工作进程。
+
+融合和分离部署的日志目录都保留启动时间（精确到微秒），并在末尾追加本项目当前 Git 提交号的前 12 位。每份日志首行的 `[replayssm] commit=...` 记录完整提交号。候选模式的 `ascend_commit` 单独记录实际加载的 vLLM-Ascend 源码提交号。缺少 Git 元数据时，相应字段显示 `unknown`，不影响启动。
+
+默认配置的启动参数应显示 `"variant": "candidate"`。检查 `ReplaySSM pid=... variant=candidate` 以及首次推测解码时的 `ReplaySSM commit_context=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
 
 <a id="native-serve"></a>
 
@@ -144,7 +148,11 @@ bash scripts/install_serve.sh --pd-split --plan
 bash scripts/install_serve.sh --pd-split
 ```
 
-每次启动都会在 `artifacts/logs/pd_split/<时间戳>/` 下分别保存三份日志，终端会打印路径。加上 `--log-dir /path/to/logs` 可替换日志根目录，融合和分离部署仍分别使用 `pd_fusion/` 和 `pd_split/`。按 Ctrl+C 可停止本次启动的整组进程。任一进程提前退出时，启动器会停止其余进程并返回非零状态。
+**分离部署的启动终端实时显示代理日志**，P 和 D 的常规日志只写入各自的文件。三份日志都保存在 `artifacts/logs/pd_split/<时间戳>_<短提交号>/` 下，终端会打印路径。加上 `--log-dir /path/to/logs` 可替换日志根目录，融合和分离部署仍分别使用 `pd_fusion/` 和 `pd_split/`。
+
+**任一端报错，整组停止。** 使用 `--pd-split` 时，启动器持续监控 P、D 和代理。任一服务提前退出、输出 `ERROR`、`CRITICAL`、`FATAL` 级别日志、打印 Python 异常栈或在访问日志中记录推理请求返回 HTTP 5xx 时，终端会标出出错角色、日志路径和可用的错误信息。启动器会停止整组并返回非零状态。普通重试警告不会触发停机。
+
+在启动终端按 Ctrl+C 也会停止本次启动的 P、D、代理及其工作进程。启动器先请求进程退出，最多等待 3 秒后强制清理，等待期间再次按 Ctrl+C 可立即强制清理。
 
 在另一个终端分别检查 P、D 和代理，再将请求发到 **代理端口 1010**。代理的 `/healthcheck` 只返回实例登记情况，两个后端的 `/health` 都成功后才能确认服务就绪。
 

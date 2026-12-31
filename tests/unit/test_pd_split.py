@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,7 @@ def test_plan_split_and_standalone_roles_match(tmp_path):
             "replayssm_config": {"defer_flush": True},
         }
         env = child["env"]
+        assert env["REPLAYSSM_ROLE"] == role
         assert env["ASCEND_RT_VISIBLE_DEVICES"] == devices
         assert env["LD_LIBRARY_PATH"] == "/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib/:/runtime"
         assert env["HCCL_SOCKET_IFNAME"] == env["GLOO_SOCKET_IFNAME"] == env["TP_SOCKET_IFNAME"] == "enp209s0f3"
@@ -96,10 +98,12 @@ def test_actual_script_separates_processes_and_logs(tmp_path, variant):
     cli.mkdir(parents=True)
     (tmp_path / "vllm/__init__.py").touch()
     if variant == "candidate":
-        # Keep the real plugin's pinned-source checks. Stand in for the NPU and CLI.
+        # Keep the real plugin's compatibility checks. Stand in for the NPU and CLI.
         from tests.unit.test_release import release_tree
 
         release_tree(tmp_path)
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git/HEAD").write_text("abcdef12" * 5)
         (tmp_path / "torch_npu.py").touch()
         (tmp_path / "vllm/platforms.py").write_text(
             "from types import SimpleNamespace\ncurrent_platform = SimpleNamespace(device_type='npu')\n"
@@ -150,17 +154,48 @@ sys.exit(13)
     target["mooncake"]["decode"]["port"] = 8901
     path = tmp_path / "split.json"
     path.write_text(json.dumps(target))
+    # The launcher runs without git on PATH. Check the result independently
+    # against this project's checkout, not the test cwd or the Ascend submodule.
+    root = SCRIPT.parents[1]
+    commit = "unknown"
+    if (root / ".git").exists():
+        commit = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+    header = f"[replayssm] commit={commit}"
+
+    def check_log(path):
+        stamp, suffix = path.parent.name.rsplit("_", 1)
+        datetime.strptime(stamp, "%Y-%m-%d_%H-%M-%S_%f")
+        assert suffix == commit[:12]
+        first, *lines = path.read_text().splitlines()
+        assert first == header
+        if variant == "candidate" and path.name != "proxy.log":
+            (revision,) = [line for line in lines if line.startswith("ReplaySSM pid=")]
+            assert f"ascend={tmp_path}/vllm_ascend ascend_commit={'abcdef12' * 5}" in revision
+            lines.remove(revision)
+        return lines
+
     result = launch(tmp_path, "--pd-split", "--config", path, "--variant", variant)
     assert result.returncode == 13, result.stderr
+    assert result.stdout.count(header) == 1
+    assert "proxy only" in result.stdout
+    assert "kv_producer" not in result.stdout and "kv_consumer" not in result.stdout
     (directory,) = (tmp_path / "logs/pd_split").iterdir()
-    assert {p.name: p.read_text().strip() for p in directory.iterdir()} == {
-        "prefill.log": f"kv_producer 0,1 {variant == 'candidate'}",
-        "decode.log": f"kv_consumer 2,3 {variant == 'candidate'}",
-        "proxy.log": "proxy only",
+    assert {p.name: check_log(p) for p in directory.iterdir()} == {
+        "prefill.log": [f"kv_producer 0,1 {variant == 'candidate'}"],
+        "decode.log": [f"kv_consumer 2,3 {variant == 'candidate'}"],
+        "proxy.log": ["proxy only"],
     }
-    assert launch(tmp_path, "--variant", "native").returncode == 0
+    result = launch(tmp_path, "--variant", variant)
+    assert result.returncode == 0 and "only fused" in result.stdout
+    assert result.stdout.count(header) == 1
     (fused,) = (tmp_path / "logs/pd_fusion").glob("*/fused.log")
-    assert fused.read_text().strip() == "only fused"
+    *banner, last = check_log(fused)
+    assert last == "only fused"
+    if variant == "candidate":
+        (plan,) = banner
+        assert json.loads(plan.removeprefix("[replayssm] "))["variant"] == variant
+    else:
+        assert not banner
     proxy.unlink()
     result = launch(tmp_path, "--pd-split", "--config", path)
     assert result.returncode == 2 and "proxy.script" in result.stderr

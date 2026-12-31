@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import _LAUNCH_ENV
 from .config import DEFAULT_SPLIT_CONFIG, ROLES, VARIANTS, defer_flush_enabled, load_config, resolve_launch
-from .supervisor import redirect_log, run_split
+from .supervisor import run_services, run_split
 
 _ASCEND_PLUGINS = ("ascend", "ascend_model", "ascend_model_loader", "ascend_kv_connector", "ascend_service_profiling")
 _PROXIES = [
@@ -63,6 +63,7 @@ def service_plan(config: dict, variant: str | None, role: str, base: dict[str, s
         VLLM_CACHE_ROOT=str(vllm_cache / "replayssm" / key),
         TRITON_CACHE_DIR=str(triton_cache / "replayssm" / key),
         REPLAYSSM_VARIANT=variant,
+        REPLAYSSM_ROLE=role,
         VLLM_PLUGINS=",".join(dict.fromkeys(plugins)),
     )
     return plan
@@ -80,6 +81,7 @@ def _command(plan: dict) -> tuple[list[str], dict[str, str]]:
     # exec starts the loader with the per-role library search path already set.
     env = dict(os.environ)
     env.pop("REPLAYSSM_VARIANT", None)
+    env.pop("REPLAYSSM_ROLE", None)
     env.update(plan["env"])
     for key in (_LAUNCH_ENV, *plan.get("unset_env", ())):
         env.pop(key, None)
@@ -89,11 +91,11 @@ def _command(plan: dict) -> tuple[list[str], dict[str, str]]:
     return [sys.executable, "-u", "-m", module, *plan["vllm_argv"]], env
 
 
-def run_service(plan: dict) -> int:
-    # All candidate processes must have the same importable main module,
-    # including launches from the optional installed console script.
-    argv, env = _command(plan)
-    return os.execve(sys.executable, argv, env)
+def run_service(plan: dict, log_dir: Path | None = None) -> int:
+    role = plan["role"]
+    log_root = log_dir / ("pd_fusion" if role == "fused" else "pd_split") if log_dir else None
+    banner = "[replayssm] " + json.dumps(plan, sort_keys=True) if plan["variant"] == "candidate" else None
+    return run_services({role: _command(plan)}, log_root, banner=banner)
 
 
 def run_candidate(argv: list[str]) -> int:
@@ -176,11 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.pd_split:
         commands = {role: _command(child) for role, child in plan.items()}
         return run_split(commands, (args.log_dir or _LOG_ROOT) / "pd_split")
-    if args.log_dir:
-        redirect_log(args.log_dir / ("pd_fusion" if args.role == "fused" else "pd_split"), args.role)
-    if plan["variant"] == "candidate":
-        print("[replayssm] " + json.dumps(plan, sort_keys=True), flush=True)
-    return run_service(plan)
+    return run_service(plan, args.log_dir)
 
 
 if __name__ == "__main__":

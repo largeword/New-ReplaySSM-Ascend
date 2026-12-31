@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in bootstrap. General plugin imports must work even on CPU-only hosts."""
 
-import hashlib
 import importlib.util
-import logging
 import os
 import sys
 from importlib import import_module, metadata
@@ -12,10 +10,12 @@ from pathlib import Path
 from threading import RLock
 
 from . import _launched_variant
-from .integration.release import ASCEND_COMMIT, DIGESTS
+from ._revision import git_commit
+from .integration.release import verify_module
 
 # Apply callbacks only after the native module has installed its own patches.
 # The alias callbacks also handle engine-core processes that loaded Ascend first.
+_MOONCAKE = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker"
 _HOOKS = {
     "vllm_ascend.ascend_config": "integration.hooks.install_ascend_config",
     "vllm_ascend.models.qwen_gdn_recoverssm": "integration.model.install_descriptors",
@@ -24,17 +24,28 @@ _HOOKS = {
     "vllm_ascend.attention.gdn_recoverssm_metadata": "integration.hooks.install_metadata",
     "vllm_ascend.patch.worker.patch_qwen3_5": "integration.hooks.install_qwen",
     "vllm_ascend.worker.v2.model_states.mamba_hybrid": "worker.precopy.install_worker",
-    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker": "distributed.mooncake.install_transfer",
+    _MOONCAKE: "distributed.mooncake.install_transfer",
 }
 _lock = RLock()
 _active = None
 
 
+def _active_hooks():
+    split = os.environ.get("REPLAYSSM_ROLE") in ("prefill", "decode")
+    return tuple(name for name in _HOOKS if split or name != _MOONCAKE)
+
+
+def _module_path(root, fullname):
+    return root.joinpath(*fullname.split(".")[1:]).with_suffix(".py")
+
+
 def verify_release(root):
-    for relpath, digest in DIGESTS.items():
-        path = root / relpath
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise RuntimeError(f"Incompatible Ascend module {path}; install vllm-ascend {ASCEND_COMMIT}")
+    # A renamed hook module would never reach the finder. Check only the
+    # required paths here, without importing the NPU stack ahead of vLLM.
+    for name in _active_hooks():
+        path = _module_path(root, name)
+        if not path.is_file():
+            raise RuntimeError(f"Incompatible Ascend module {name}: missing hook target {path}")
 
 
 def _preflight():
@@ -51,6 +62,7 @@ def _preflight():
 def _apply(module):
     if getattr(module, "_replayssm_installed", False):
         return
+    verify_module(module)
     path, name = _HOOKS[module.__name__].rsplit(".", 1)
     callback = getattr(import_module(f"replayssm_ascend.{path}"), name)
     callback(module)
@@ -64,16 +76,17 @@ class _Loader(SourceFileLoader):
 
 
 class _Finder:
-    """Use the normal file loader for a closed set of modules in the pinned package."""
+    """Use the normal file loader for the hooks applicable to this service."""
 
     def __init__(self, root):
         self.root = root
+        self.hooks = _active_hooks()
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname not in _HOOKS:
+        if fullname not in self.hooks:
             return None
         spec = PathFinder.find_spec(fullname, path)
-        expected = self.root.joinpath(*fullname.split(".")[1:]).with_suffix(".py")
+        expected = _module_path(self.root, fullname)
         if spec is None or not spec.origin or Path(spec.origin).resolve() != expected:
             raise ImportError(f"Unexpected ReplaySSM integration path for {fullname}, expected {expected}")
         spec.loader = _Loader(fullname, spec.origin)
@@ -97,7 +110,7 @@ def register():
         finder = _Finder(root)
         sys.meta_path.insert(0, finder)
         try:
-            for name in _HOOKS:
+            for name in finder.hooks:
                 module = sys.modules.get(name)
                 if module is not None:
                     _apply(module)
@@ -105,11 +118,9 @@ def register():
             sys.meta_path.remove(finder)
             raise
         _active = variant
-        logging.getLogger("replayssm_ascend").info(
-            "ReplaySSM pid=%s variant=%s plugin=%s ascend=%s revision=%s",
-            os.getpid(),
-            variant,
-            __file__,
-            root,
-            ASCEND_COMMIT,
+        # Registration precedes vLLM's logging setup, including on spawn.
+        print(
+            f"ReplaySSM pid={os.getpid()} variant={variant} plugin={__file__} "
+            f"ascend={root} ascend_commit={git_commit(root.parent)}",
+            flush=True,
         )

@@ -8,6 +8,7 @@ from .. import _launched_variant
 from ..config import defer_flush_enabled
 from ..layout import GDNReplayLayout
 from .model import bind_layer
+from .release import verify_module
 
 log = logging.getLogger("replayssm_ascend")
 
@@ -45,6 +46,9 @@ def install_qwen(module):
 
     if get_ascend_device_type().name != "A3":
         raise RuntimeError("ReplaySSM requires an A3 build of vLLM-Ascend")
+    from vllm_ascend.attention import gdn
+
+    verify_module(gdn)
     from ..attention.gdn import _forward_core
 
     refresh_model_alias(module)
@@ -92,7 +96,7 @@ def get_context(self):
             max_num_reqs=max(self.vllm_config.scheduler_config.max_num_seqs, self._ones.shape[0]),
         )
         log.info(
-            "ReplaySSM commit=%s layers=%d layout=%s",
+            "ReplaySSM commit_context=%s layers=%d layout=%s",
             type(context).__module__,
             len(context.layer_caches),
             context.layer_caches[0].replay_layout,
