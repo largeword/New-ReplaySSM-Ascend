@@ -167,7 +167,8 @@ sys.exit(13)
         datetime.strptime(stamp, "%Y-%m-%d_%H-%M-%S_%f")
         assert suffix == commit[:12]
         first, *lines = path.read_text().splitlines()
-        assert first == header
+        assert first.startswith(header + " vllm_version=")
+        assert " vllm_commit=" in first and " ascend_version=" in first and " ascend_commit=" in first
         if variant == "candidate" and path.name != "proxy.log":
             (revision,) = [line for line in lines if line.startswith("ReplaySSM pid=")]
             assert f"ascend={tmp_path}/vllm_ascend ascend_commit={'abcdef12' * 5}" in revision

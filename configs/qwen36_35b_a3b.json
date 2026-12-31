@@ -10,7 +10,6 @@
   "mamba_cache_dtype": "bfloat16",
   "mamba_ssm_cache_dtype": "float32",
   "enable_prefix_caching": true,
-  "mamba_cache_mode": "align",
   "use_replayssm": true,
   "additional_config": {"replayssm_config": {"defer_flush": true}},
   "speculative_config": {"method": "mtp", "num_speculative_tokens": 7},

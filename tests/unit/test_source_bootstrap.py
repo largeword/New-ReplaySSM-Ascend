@@ -79,9 +79,10 @@ def test_source_checkout_bootstraps_nested_spawn(tmp_path, role, variant):
     runtime = tmp_path / "runtime"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(runtime)
     site = next((runtime / "lib").glob("python*/site-packages"))
-    dist = site / "vllm-0.34.0.dist-info"
+    # A compatible vendor build must not fail a release-number check.
+    dist = site / "vllm-0.99.0+vendor.dist-info"
     dist.mkdir()
-    (dist / "METADATA").write_text("Name: vllm\nVersion: 0.34.0\n")
+    (dist / "METADATA").write_text("Name: vllm\nVersion: 0.99.0+vendor\n")
     (site / "torch_npu.py").touch()
     (site / "torch.py").write_text("dtype = object\n")
     device = release_tree(site) / "device"
@@ -106,5 +107,7 @@ def test_source_checkout_bootstraps_nested_spawn(tmp_path, role, variant):
     )
     logs = "".join(p.read_text() for p in checkout.rglob("*.log"))
     assert result.returncode == 0, result.stderr + logs
+    if variant == "candidate":
+        assert logs.count("vllm_version=0.99.0+vendor") >= 4
     assert len({(checkout / name).read_text() for name in ("server", "engine", "worker0", "worker1")}) == 4
     assert not list(checkout.glob("*.egg-info"))

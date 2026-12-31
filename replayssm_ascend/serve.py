@@ -12,6 +12,7 @@ from importlib import metadata
 from pathlib import Path
 
 from . import _LAUNCH_ENV
+from ._revision import upstream_revisions
 from .config import DEFAULT_SPLIT_CONFIG, ROLES, VARIANTS, defer_flush_enabled, load_config, resolve_launch
 from .supervisor import run_services, run_split
 
@@ -25,7 +26,8 @@ _LOG_ROOT = Path("artifacts/logs")
 def _cache_key(config: dict, variant: str, role: str) -> str:
     # The outer vLLM graph cache may otherwise reuse a graph captured with a different plugin.
     digest = hashlib.sha256(json.dumps(config, sort_keys=True, allow_nan=False).encode())
-    for dist in ("vllm", "vllm-ascend", "torch", "torch-npu", "triton-ascend"):
+    digest.update(upstream_revisions().encode())
+    for dist in ("torch", "torch-npu", "triton-ascend"):
         try:
             version = metadata.version(dist)
         except metadata.PackageNotFoundError:

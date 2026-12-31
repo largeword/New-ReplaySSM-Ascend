@@ -26,7 +26,8 @@ _CALLS = {
     "attention.gdn": {
         "ensure_gdn_checkpoint_workspace": 2,
         "run_gdn_checkpoint_prefill": 9,
-        "record_attention_compute_start": 0,
+        "gdn_layer_norm_scatter_npu": 6,
+        "DeviceOperator.fused_gdn_gating": 4,
     },
     "worker.v2.model_states.mamba_hybrid": {
         "AscendMambaHybridModelState.initialize_kv_cache": 3,
@@ -37,13 +38,24 @@ _CALLS = {
     },
 }
 
+_FORWARD_KWARGS = ("z", "norm_scatter_out", "norm_scatter_idx", "norm_scatter_mask", "restore_idx")
+_KEYWORDS = {
+    "_GDN_PATCH_TARGET._forward_core": _FORWARD_KWARGS,
+    "AscendGatedDeltaNetAttention._forward_core": _FORWARD_KWARGS,
+    "gdn_layer_norm_scatter_npu": ("activation", "out", "restore_idx"),
+    "DeviceOperator.fused_gdn_gating": ("output_raw_beta",),
+}
+
 
 def verify_module(module):
     """Inspect after normal module execution, before replacing any methods."""
     name = module.__name__.removeprefix("vllm_ascend.")
     if name == "ascend_config" and not isinstance(getattr(module, "AscendConfig", None), type):
         raise RuntimeError(f"Incompatible Ascend module {module.__name__}: expected class AscendConfig")
-    for path, count in _CALLS.get(name, {}).items():
+    calls = _CALLS.get(name, {})
+    if name.endswith(".mooncake.base_worker") and hasattr(module, "_persistent_mamba_transfer_spec"):
+        calls = {**calls, "_persistent_mamba_transfer_spec": 2}
+    for path, count in calls.items():
         try:
             target = attrgetter(path)(module)
             if not callable(target):
@@ -53,7 +65,7 @@ def verify_module(module):
             except (TypeError, ValueError):
                 # Some extension callables do not expose a Python signature.
                 continue
-            parameters.bind(*([None] * count))
+            parameters.bind(*([None] * count), **dict.fromkeys(_KEYWORDS.get(path, ())))
         except (AttributeError, TypeError) as exc:
             raise RuntimeError(
                 f"Incompatible Ascend module {module.__name__}: {path} must accept {count} positional arguments ({exc})"

@@ -4,13 +4,13 @@
 import importlib.util
 import os
 import sys
-from importlib import import_module, metadata
+from importlib import import_module
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
 from threading import RLock
 
 from . import _launched_variant
-from ._revision import git_commit
+from ._revision import upstream_revisions
 from .integration.release import verify_module
 
 # Apply callbacks only after the native module has installed its own patches.
@@ -49,8 +49,6 @@ def verify_release(root):
 
 
 def _preflight():
-    if metadata.version("vllm").split("+")[0] != "0.34.0":
-        raise RuntimeError("ReplaySSM requires vLLM 0.34.0")
     spec = importlib.util.find_spec("vllm_ascend")
     if spec is None or not spec.origin:
         raise RuntimeError("vllm-ascend is required for ReplaySSM")
@@ -120,7 +118,7 @@ def register():
         _active = variant
         # Registration precedes vLLM's logging setup, including on spawn.
         print(
-            f"ReplaySSM pid={os.getpid()} variant={variant} plugin={__file__} "
-            f"ascend={root} ascend_commit={git_commit(root.parent)}",
+            f"ReplaySSM pid={os.getpid()} role={os.environ.get('REPLAYSSM_ROLE', 'fused')} "
+            f"variant={variant} plugin={__file__} {upstream_revisions()}",
             flush=True,
         )

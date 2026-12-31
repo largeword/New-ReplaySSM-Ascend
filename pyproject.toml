@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "replayssm-ascend"
 version = "0.1.0"
-description = "Deferred GDN checkpointing for vLLM 0.34 on Ascend A3"
+description = "Deferred GDN checkpointing for vLLM on Ascend A3"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
 dependencies = []
@@ -25,8 +25,10 @@ include = ["replayssm_ascend*"]
 [dependency-groups]
 dev = [
     "pytest>=8", "pytest-xdist>=3.6", "ruff",
-    "vllm==0.34.0+cpu", "torch==2.14.0+cpu", "torchvision==0.29.2+cpu",
+    "vllm==0.36.0+cpu", "torch==2.14.0+cpu", "torchvision==0.29.2+cpu",
     "torchaudio==2.11.1+cpu", "torchcodec==1.0.0+cpu",
+    # The Linux intel-openmp wheel requires this runtime, omitted by its index metadata.
+    "intel-cmplr-lib-ur==2024.2.1",
     "triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
 ]
 
@@ -47,7 +49,7 @@ explicit = true
 
 [[tool.uv.index]]
 name = "vllm-cpu"
-url = "https://wheels.vllm.ai/0.34.0/cpu"
+url = "https://wheels.vllm.ai/0.36.0/cpu"
 explicit = true
 
 [tool.pytest.ini_options]

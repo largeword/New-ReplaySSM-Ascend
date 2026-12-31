@@ -4,7 +4,7 @@
 
 ## 基线与参考代码
 
-以 `reference/replayssm-flush-buffer-ysm` 的提交 `190368cd3` 作为只读参考。插件面向原版 vLLM 0.34.0 和 `reference/vllm-ascend` 发布分支的提交 `8c12664c7`。使用默认配置分别启动新进程，对比 `--variant candidate` 的延迟写回与 `--variant native` 的原生 ReplaySSM。原生模式保留 `use_replayssm` 设置。该字段关闭或缺失时验证原生 vLLM 不带 `--use-replayssm`。操作步骤见[启动说明](../README.md#a3-serve)和[部署指南](../docs/serving.md)。
+以 `reference/replayssm-flush-buffer-ysm` 的提交 `190368cd3` 作为只读参考。本次适配以 vLLM-Ascend `main` 提交 `46cf39f63` 和该提交 A3 镜像指定的 vLLM `v0.36.0`（`770a0d5ea`）为唯一验证基线。后续按[手动更新流程](../README.md#手动更新开发基线)同步。真机运行只检查所需接口。使用默认配置分别启动新进程，对比 `--variant candidate` 的延迟写回与 `--variant native` 的原生 ReplaySSM。原生模式保留 `use_replayssm` 设置。该字段关闭或缺失时验证原生 vLLM 不带 `--use-replayssm`。操作步骤见[启动说明](../README.md#a3-serve)和[部署指南](../docs/serving.md)。
 
 验证免安装启动时，`tests/unit/test_source_bootstrap.py` 使用没有 pip 和项目安装记录的临时环境，检查主进程、模拟 EngineCore 和两个工作进程在首次导入 vLLM 时的 Hook 状态。融合、预填充和解码都要覆盖 `candidate` 与 `native` 两种模式。
 
@@ -35,7 +35,7 @@ uv run --locked python .harness/check_replay.py
 bash scripts/test_cpu.sh
 ```
 
-第一条命令检查页面布局和逐请求规则。第二条命令还运行单元测试与 Triton 解释器测试。编译后的数值校验见 [CANN 功能仿真](../docs/simulation.md)。真机需进一步检查前缀复用、图回放、分离部署时的缓存传输和相同输入下的输出词元编号。
+第一条命令检查页面布局和逐请求规则。更新主线后需核对 GDN 门控归一化只执行一次、图填充行保持不变、第二版模型运行器的预拷贝保留待写回前缀、Mooncake 注册和传输完整的三个缓存分量。第二条命令还运行单元测试与 Triton 解释器测试。编译后的数值校验见 [CANN 功能仿真](../docs/simulation.md)。真机需进一步检查前缀复用、图回放、分离部署时的缓存传输和相同输入下的输出词元编号。
 
 使用 `model-infer-optimize` 分析模型基线、图模式和缓存行为，使用 `triton-op-generator` 检查现有内核。单独评估 TileLang 移植时使用 `tilelang-op-orchestrator`，分析算子瓶颈时使用 `ops-perf-optimize`。
 

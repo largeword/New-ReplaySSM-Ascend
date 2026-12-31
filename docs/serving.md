@@ -33,9 +33,9 @@ bash scripts/install_serve.sh --additional-config '{"replayssm_config":{"defer_f
 
 `native` 直接调用当前 Python 解释器的 `vllm.entrypoints.cli.main`。启动器设置 `ASCEND_RT_VISIBLE_DEVICES`，沿用上游的插件发现机制和缓存环境，不启用本项目的插件，也不向上游传入 `replayssm_config`。直接启动上游 ReplaySSM 的等价命令见 [README](../README.md#upstream-replayssm)。
 
-只有 `candidate` 启用本项目插件。主进程、EngineCore 和工作进程直接使用当前仓库的源码。主进程在 vLLM 初始化硬件平台前注册 Hook，`spawn` 子进程在导入运行目标前注册，`fork` 子进程继承已有 Hook。启动器按角色隔离 vLLM 与 Triton 缓存。`--plan` 中的 `VLLM_PLUGINS` 无需列出 `replayssm_ascend`，项目启动入口会直接执行注册。
+只有 `candidate` 启用本项目插件。主进程、EngineCore 和工作进程直接使用当前仓库的源码。主进程在 vLLM 初始化硬件平台前注册 Hook，`spawn` 子进程在导入运行目标前注册，`fork` 子进程继承已有 Hook。启动器按角色、配置、项目源码以及上游版本和可获取的提交号隔离 vLLM 与 Triton 缓存。`--plan` 中的 `VLLM_PLUGINS` 无需列出 `replayssm_ascend`，项目启动入口会直接执行注册。
 
-候选模式要求 vLLM 0.34.0。启动时先确认所需的 vLLM-Ascend 模块存在，加载时再检查 Hook 依赖的类、方法和调用参数。仅预填充和解码角色启用 Mooncake 传输检查。遇到 `Incompatible Ascend module` 时，按报错中的模块路径、接口名或缺少的参数排查。可选参数、注释或无关配置的变化不会因文件内容不同而触发报错。接口检查无法验证算子语义和数值结果，部署新版本后仍需执行[冒烟测试](#smoke)。
+本次基线是 vLLM-Ascend `main` 提交 `46cf39f63` 和其 A3 镜像配套的 vLLM `v0.36.0`。候选模式允许其他接口兼容的版本。启动时先确认所需的 vLLM-Ascend 模块存在，加载时再检查 Hook 依赖的类、方法和调用参数。仅预填充和解码角色启用 Mooncake 传输检查。遇到 `Incompatible Ascend module` 时，按报错中的模块路径、接口名或缺少的参数排查。可选参数、注释或无关配置的变化不会因文件内容不同而触发报错。接口检查无法验证算子语义和数值结果，部署新版本后仍需执行[冒烟测试](#smoke)。
 
 默认稠密配置省略了 `host`、`dtype`、`mamba_cache_dtype` 和 `mamba_ssm_cache_dtype`。`native` 沿用 vLLM 的默认值，若在配置文件中显式指定则按文件传入。`candidate` 默认监听 `127.0.0.1`，显式传入项目所需的计算和缓存精度。可用 `--plan` 核对生效的 `variant`、`vllm_argv` 和 `env`。
 
@@ -61,7 +61,7 @@ curl -fsS http://127.0.0.1:1010/v1/completions -H 'Content-Type: application/jso
 
 启动终端实时显示融合服务的标准输出和错误输出，并保存到 `artifacts/logs/pd_fusion/<时间戳>_<短提交号>/fused.log`。如需复用设备或端口，先在服务终端按 Ctrl+C 停止本次启动的服务、EngineCore 和工作进程。进行对照测试时，使用同一份两个开关都已开启的配置，分别用 `--variant native` 和 `--variant candidate` 启动新进程。
 
-融合与分离部署的目录名都包含精确到微秒的启动时间和当前项目 Git 提交号的前 12 位。每份日志首行的 `commit` 是项目完整提交号。候选模式另在插件注册时输出实际加载路径和 vLLM-Ascend 的 `ascend_commit`。启动器直接读取 Git 元数据，无需安装 Git。缺少元数据时使用 `unknown`。提交号反映当前 `HEAD`，不包含未提交的修改。
+融合与分离部署的目录名都包含精确到微秒的启动时间和当前项目 Git 提交号的前 12 位。每份日志首行的 `commit` 是项目完整提交号。同一行记录 `vllm_version`、`vllm_commit`、`ascend_version`、`ascend_commit` 和两个包的路径。候选模式在各进程注册插件时再次输出这些信息。启动器直接读取 Git 元数据，安装包也可提供短提交号，无需安装 Git。缺少元数据时使用 `unknown`。提交号反映当前 `HEAD`，不包含未提交的修改。
 
 ## 修改服务配置
 
@@ -79,14 +79,14 @@ curl -fsS http://127.0.0.1:1010/v1/completions -H 'Content-Type: application/jso
 - `model` 应指向带有 MTP 权重的本地模型目录或模型 ID。启动参数 `--model` 只覆盖这一项。客户端请求中的 `model` 应填写 `served_model_name` 指定的服务别名。
 - `devices` 应列出 TP × DP 个互不重复的物理 NPU 编号。启动器将其写入 `ASCEND_RT_VISIBLE_DEVICES`。GDN 的键头数和值头数都必须能被 TP 整除。
 - 项目插件使用 BF16 激活和卷积状态、FP32 SSM 检查点。可通过 `--mtp 3` 或 `--mtp 7` 临时覆盖 `speculative_config.num_speculative_tokens`。
-- 开启前缀缓存时使用 `enable_prefix_caching=true` 和 `mamba_cache_mode="align"`，关闭时分别使用 `false` 和 `"none"`。vLLM 0.34 根据前缀缓存开关确定 Mamba 缓存模式。每个对齐块至少要容纳全部草稿词元和一个目标词元。
+- 使用 `enable_prefix_caching` 控制前缀缓存。上游根据该开关确定 Mamba 缓存模式。旧配置中的 `mamba_cache_mode` 可省略，保留时必须和开关一致，启动器不会将其传给 vLLM。每个对齐块至少要容纳全部草稿词元和一个目标词元。
 - 默认使用 `FULL_DECODE_ONLY`。稠密模型启用异步调度，并在 `compilation_config.cudagraph_capture_sizes` 中显式列出图捕获规模。若要关闭图捕获，传入 `--eager` 或设置 `enforce_eager=true`。
 
 <a id="split-pd"></a>
 
 ## 在单机上分离预填充和解码
 
-先在昇腾环境中配置 Mooncake 传输组件，停止占用预填充设备或 1010 端口的融合服务。默认分离配置使用 `qwen3_5_mtp`、7 个草稿词元和延迟写回。两端都关闭前缀缓存，设置 `mamba_cache_mode="none"`。每批最多 16,384 个词元，预填充和解码的最大序列数分别为 64 和 32。
+先在昇腾环境中配置 Mooncake 传输组件，停止占用预填充设备或 1010 端口的融合服务。默认分离配置使用 `qwen3_5_mtp`、7 个草稿词元和延迟写回。两端都关闭前缀缓存。每批最多 16,384 个词元，预填充和解码的最大序列数分别为 64 和 32。
 
 ### 一次启动 P、D 和代理
 
@@ -125,6 +125,8 @@ bash scripts/install_serve.sh --role decode
 | MoE 模型 TP4、DP1 | 解码端（消费者） | 4–7 | 8991 | 37000–37004 |
 
 `mooncake.prefill` 和 `mooncake.decode` 分别指定设备与端口，两端共用 TP、DP、MTP 深度和缓存设置。启动器根据 TP 和 DP 自动生成 `kv_connector_extra_config` 中的两端并行度。从各自的 `kv_port` 开始，为 TP × DP 个工作进程预留握手端口，再为 DP 个调度器预留端口。两组端口与三个 HTTP 端口不能重叠。稠密模型使用 NPU 缓冲区，P、D 的 `engine_id` 分别是 `"0"` 和 `"2"`。`MooncakeConnectorV2` 使用拉取模式，`use_layerwise` 默认为 `false`。
+
+延迟写回时，Mooncake 需要传输卷积状态、FP32 检查点和包含待写回计数的回放页。原生 ReplaySSM 仅传输前两个分量。请确保两端使用相同模式、推测深度和并行度。
 
 外部路由器或测试客户端先把提示词发给预填充端，请求中设置 `max_tokens=1` 和 `kv_transfer_params={"do_remote_decode":true}`。随后把相同的提示词、预填充端返回的 `kv_transfer_params` 和期望的生成长度发给解码端。只收到生成结果还不足以证明分离部署已生效，需核对两端的传输记录。
 

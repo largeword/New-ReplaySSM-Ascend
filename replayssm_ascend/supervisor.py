@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
-from ._revision import git_commit
+from ._revision import git_commit, upstream_revisions
 from ._split_errors import SplitErrors
 
 
@@ -90,6 +90,7 @@ def run_services(
     visible = "proxy" if split else next(iter(commands))
     commit = git_commit(Path(__file__).resolve().parents[1]) if log_root else "unknown"
     directory = _log_directory(log_root, commit) if log_root else None
+    header = f"[replayssm] commit={commit} {upstream_revisions()}\n".encode() if directory else None
     children = {}
     stopped = 0
     force = False
@@ -135,7 +136,7 @@ def run_services(
                     path = directory / f"{role}.log"
                     print(f"[replayssm] {role} log: {path}", flush=True)
                     log = stack.enter_context(path.open("xb", buffering=0))
-                    log.write(f"[replayssm] commit={commit}\n".encode())
+                    log.write(header)
                     readers[role] = stack.enter_context(path.open("rb", buffering=0))
                     if role == visible:
                         stack.callback(drain_log)

@@ -2,8 +2,11 @@
 
 import ast
 import importlib
-import subprocess
+import inspect
+import re
+import shutil
 import sys
+from importlib import metadata
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
@@ -13,22 +16,42 @@ import pytest
 import torch
 
 from replayssm_ascend import plugin
+from replayssm_ascend._revision import git_commit
 from replayssm_ascend.integration.model import validate_deferred
 
-ASCEND_COMMIT = "8c12664c734311932338b40358ce8237efa27ae3"
+ASCEND_SOURCE = Path(__file__).resolve().parents[2] / "reference/vllm-ascend/vllm_ascend"
+
+
+def test_cpu_baseline_matches_a3_image():
+    """Only the development environment is locked to the checked-out A3 image."""
+    from vllm._version import __commit_id__
+
+    dockerfile = (ASCEND_SOURCE.parent / "Dockerfile.a3").read_text()
+    tag = re.search(r"^ARG VLLM_TAG=v(\S+)$", dockerfile, re.M)[1]
+    commit = re.search(r"^ARG VLLM_COMMIT=(.*)$", dockerfile, re.M)[1].strip('"')
+    source = git_commit(ASCEND_SOURCE.parents[1] / "vllm")
+    assert source != "unknown" and __commit_id__ and source.startswith(__commit_id__.removeprefix("g"))
+    if commit:
+        assert source.startswith(commit)
+    else:
+        assert metadata.version("vllm") == tag + "+cpu"
 
 
 def release_tree(dest):
-    repo = Path(__file__).resolve().parents[2] / "reference/vllm-ascend"
-    if not (repo / ".git").exists():
-        pytest.skip("requires reference/vllm-ascend for source compatibility checks")
+    if not ASCEND_SOURCE.is_dir():
+        pytest.fail("Initialize the reference/vllm-ascend submodule for source compatibility tests")
     root = dest / "vllm_ascend"
     targets = (name.removeprefix("vllm_ascend.").replace(".", "/") + ".py" for name in plugin._HOOKS)
-    for rel in (*targets, "attention/gdn.py", "config_utils.py"):
+    for rel in (
+        *targets,
+        "attention/gdn.py",
+        "attention/tree_attention/common_tree.py",
+        "models/qwen4_exp/recoverssm_config.py",
+        "config_utils.py",
+    ):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = subprocess.check_output(["git", "-C", repo, "show", f"{ASCEND_COMMIT}:vllm_ascend/{rel}"])
-        path.write_bytes(content)
+        shutil.copyfile(ASCEND_SOURCE / rel, path)
     (root / "__init__.py").touch()
     return root
 
@@ -43,6 +66,55 @@ def test_reference_gdn_exports(tmp_path):
     for node in local.body:
         if isinstance(node, ast.ImportFrom) and node.module == "vllm_ascend.attention.gdn":
             assert {a.name for a in node.names} <= names
+
+
+def _declaration(path, *names):
+    """Read the real Python signature without loading any NPU libraries or function bodies."""
+    node = ast.parse(path.read_text())
+    for name in names:
+        node = next(n for n in node.body if getattr(n, "name", None) == name)
+    args = node.args
+    # Only the presence of a default matters for binding.
+    for param in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        param.annotation = None
+    args.defaults = [ast.Constant(None) for _ in args.defaults]
+    args.kw_defaults = [ast.Constant(None) if default is not None else None for default in args.kw_defaults]
+    namespace = {}
+    exec(f"def signature({ast.unparse(args)}): pass", namespace)
+    return namespace["signature"]
+
+
+def test_main_gdn_call_signatures():
+    """Check upstream call sites, our replacement and the launch-time compatibility checks together."""
+    source = ASCEND_SOURCE / "attention/gdn.py"
+    cls = "AscendGatedDeltaNetAttention"
+    patch = ModuleType("vllm_ascend.patch.worker.patch_qwen3_5")
+    patch._GDN_PATCH_TARGET = patch.AscendGatedDeltaNetAttention = NS(
+        _forward_core=_declaration(source, cls, "_forward_core"),
+        get_state_shape=_declaration(source, cls, "get_state_shape"),
+    )
+    plugin.verify_module(patch)
+    replacement = inspect.signature(_declaration(Path(plugin.__file__).parent / "attention/gdn.py", "_forward_core"))
+    calls = [
+        n
+        for n in ast.walk(ast.parse(source.read_text()))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_forward_core"
+    ]
+    assert calls
+    for call in calls:
+        replacement.bind(None, *([None] * len(call.args)), **dict.fromkeys(k.arg for k in call.keywords))
+
+    gdn = ModuleType("vllm_ascend.attention.gdn")
+    checkpoint = ASCEND_SOURCE / "ops/gdn_checkpoint.py"
+    gdn.ensure_gdn_checkpoint_workspace = _declaration(checkpoint, "ensure_gdn_checkpoint_workspace")
+    gdn.run_gdn_checkpoint_prefill = _declaration(checkpoint, "run_gdn_checkpoint_prefill")
+    gdn.gdn_layer_norm_scatter_npu = _declaration(
+        ASCEND_SOURCE / "ops/triton/qwen4_exp/gdn_layer_norm_scatter.py", "gdn_layer_norm_scatter_npu"
+    )
+    gdn.DeviceOperator = NS(
+        fused_gdn_gating=_declaration(ASCEND_SOURCE / "device/device_op.py", "BaseDeviceAdaptor", "fused_gdn_gating")
+    )
+    plugin.verify_module(gdn)
 
 
 def test_only_split_requires_mooncake(monkeypatch, tmp_path):
@@ -89,7 +161,12 @@ def test_release_ascend_config_keeps_strict_validation(monkeypatch, tmp_path, ch
         get_current_hardware_profile=lambda: NS(supports=lambda _: True, device_adaptor_family=0),
     )
     monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware_profile", hw)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.device.device_config", NS(is_950=lambda: False))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.device.device_config",
+        NS(is_950=lambda: False, get_ascend_device_type=lambda: NS(name="A3")),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.logger", NS(_LOG_MAX_BYTES=1024, _LOG_MAX_COUNT=1))
     monkeypatch.setitem(sys.modules, "vllm_ascend.kv_trace.kv_trace_config", NS(KVTraceConfig=dict))
     monkeypatch.setitem(
         sys.modules,
@@ -139,13 +216,17 @@ def test_optional_parameters_and_inherited_methods_are_compatible():
     plugin.verify_module(mod)
 
 
-def test_gdn_requires_checkpoint_and_attention_fence_interfaces():
+def test_gdn_requires_checkpoint_and_normalization_interfaces():
     gdn = ModuleType("vllm_ascend.attention.gdn")
     gdn.ensure_gdn_checkpoint_workspace = lambda layer, qkv: None
     gdn.run_gdn_checkpoint_prefill = lambda *args: None
-    with pytest.raises(RuntimeError, match="attention.gdn.*record_attention_compute_start"):
+    gdn.DeviceOperator = NS(fused_gdn_gating=lambda *args, output_raw_beta=False: None)
+    with pytest.raises(RuntimeError, match="attention.gdn.*gdn_layer_norm_scatter_npu"):
         plugin.verify_module(gdn)
-    gdn.record_attention_compute_start = lambda: None
+    gdn.gdn_layer_norm_scatter_npu = lambda *args, activation, out: None
+    with pytest.raises(RuntimeError, match="restore_idx"):
+        plugin.verify_module(gdn)
+    gdn.gdn_layer_norm_scatter_npu = lambda *args, activation, out, restore_idx: None
     plugin.verify_module(gdn)
     gdn.run_gdn_checkpoint_prefill = lambda layer, metadata: None
     with pytest.raises(RuntimeError, match="run_gdn_checkpoint_prefill.*9 positional arguments"):
@@ -179,7 +260,6 @@ def test_release_config_hooks(monkeypatch, tmp_path, already_imported):
                 mamba_ssm_cache_dtype="float32",
                 mamba_cache_dtype="bfloat16",
                 enable_prefix_caching=True,
-                mamba_cache_mode="align",
             ),
             model_config=NS(
                 dtype=torch.bfloat16,
@@ -214,6 +294,9 @@ def test_release_commit_uses_real_spec_tokens(monkeypatch, tmp_path, align):
     name = "vllm_ascend.attention.gdn_recoverssm_metadata"
     setup_release(monkeypatch, tmp_path, name)
     monkeypatch.setitem(sys.modules, "vllm_ascend.attention.recoverssm_gdn", runtime)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.utils", NS(get_mamba_cache_mode=lambda _: "align" if align else "none")
+    )
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.attention.gdn_attn_builder",

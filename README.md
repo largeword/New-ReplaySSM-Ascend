@@ -17,10 +17,12 @@
 
 ### 1. 准备 A3 环境
 
-真机直接使用昇腾环境自带的 Python，无需安装 uv。先加载驱动和 CANN 9.3 环境，确认 Python 3.12 已安装 torch-npu、Triton-Ascend、FLA 和以下两个版本的推理框架。
+真机直接使用昇腾环境自带的 Python，无需安装 uv。先加载驱动和 CANN 9.3 环境，确认 Python 3.12 已安装 torch-npu、Triton-Ascend 和 FLA。本次适配使用以下配套版本。
 
-- vLLM `v0.34.0`，按昇腾构建方式设置 `VLLM_TARGET_DEVICE=empty`。
-- vLLM-Ascend `releases/v0.34.0`，构建目标为 `SOC_VERSION=ascend910_9391`。本项目以提交 `8c12664c7` 为测试基准，允许使用接口兼容的其他提交。可以用该分支的 `Dockerfile.a3` 准备环境。分离部署还需要 Mooncake。
+- vLLM-Ascend `main` 的提交 `46cf39f63`，构建目标为 `SOC_VERSION=ascend910_9391`。分离部署还需要 Mooncake。
+- 同一提交的 [Dockerfile.a3](https://github.com/vllm-project/vllm-ascend/blob/46cf39f63e4bcc1174e1a92524df0f2ab5b00073/Dockerfile.a3) 默认使用 vLLM `v0.36.0`（`770a0d5ea`），通过 `VLLM_TARGET_DEVICE=empty` 构建。
+
+**从旧环境迁移时，建议按这份 Dockerfile 配套更新两个框架。** 只更新项目仓库或核心 vLLM，无法补齐旧版 vLLM-Ascend 缺少的 GDN 接口。启动器不会下载安装依赖，也不会自动拉取上游代码。其他版本只要接口兼容，也可以启动。
 
 确认模型目录包含 MTP 权重后，直接在仓库中执行下面的启动命令。脚本不调用 pip，不写入 Python 安装目录，也不要求配置 `PYTHONPATH`。它优先使用 `REPLAYSSM_PYTHON`，未指定时依次查找 `PATH` 中的 `python3` 和 `python`。有多个环境时，可先执行 `export REPLAYSSM_PYTHON=/path/to/ascend-env/bin/python`，指向原生 vLLM 使用的解释器。
 
@@ -53,7 +55,7 @@ bash scripts/install_serve.sh
 
 如需临时更换权重目录，可追加 `--model /path/to/model`。默认情况下，[启动器](replayssm_ascend/serve.py) 设置 `ASCEND_RT_VISIBLE_DEVICES=0,1` 和 `REPLAYSSM_VARIANT=candidate`，向 vLLM 传入 `--use-replayssm` 和 `--additional-config '{"replayssm_config":{"defer_flush":true}}'`。
 
-融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件检查 vLLM 版本，并在加载模块时核对[实际使用的 vLLM-Ascend 接口](replayssm_ascend/integration/release.py)。注释、格式和无关配置项的变化不会阻止启动。仅分离部署检查 Mooncake 接口。
+融合和分离部署共用[候选模式入口](replayssm_ascend/_candidate.py)。主进程在 vLLM 初始化平台前调用 [`register()`](replayssm_ascend/plugin.py)。通过 `spawn` 启动的 EngineCore 和工作进程会在导入各自的运行目标前注册同一套 Hook。插件在加载模块时核对[实际使用的 vLLM-Ascend 接口](replayssm_ascend/integration/release.py)。注释、格式和无关配置项的变化不会阻止启动。仅分离部署检查 Mooncake 接口。
 
 ### 3. 确认服务已启动
 
@@ -69,9 +71,9 @@ curl -fsS http://127.0.0.1:1010/v1/completions \
 
 **融合服务的标准输出和错误输出会实时显示在启动终端**，同时保存到 `artifacts/logs/pd_fusion/<时间戳>_<短提交号>/fused.log`。在启动终端按 Ctrl+C 会停止本次启动的服务、EngineCore 和工作进程。
 
-融合和分离部署的日志目录都保留启动时间（精确到微秒），并在末尾追加本项目当前 Git 提交号的前 12 位。每份日志首行的 `[replayssm] commit=...` 记录完整提交号。候选模式的 `ascend_commit` 单独记录实际加载的 vLLM-Ascend 源码提交号。缺少 Git 元数据时，相应字段显示 `unknown`，不影响启动。
+融合和分离部署的日志目录都保留启动时间（精确到微秒），并在末尾追加本项目当前 Git 提交号的前 12 位。每份日志首行用 `commit` 记录本项目的完整提交号，同时记录 vLLM 和 vLLM-Ascend 的版本、路径及提交号（`vllm_commit`、`ascend_commit`）。无法获取的字段显示 `unknown`，不影响启动。
 
-默认配置的启动参数应显示 `"variant": "candidate"`。检查 `ReplaySSM pid=... variant=candidate` 以及首次推测解码时的 `ReplaySSM commit_context=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
+默认配置的启动参数应显示 `"variant": "candidate"`。检查 `ReplaySSM pid=... role=fused variant=candidate` 以及首次推测解码时的 `ReplaySSM commit_context=... layout=GDNReplayLayout(...)`，确认工作进程加载了插件并绑定了延迟写回布局。[服务冒烟测试](docs/serving.md#smoke)还会检查推测解码计数及重复请求的输出。
 
 <a id="native-serve"></a>
 
@@ -83,13 +85,13 @@ bash scripts/install_serve.sh --variant native
 
 这条命令使用当前 Python 直接执行 vLLM 命令行入口。**`native` 保留配置中的 `use_replayssm`，忽略 `defer_flush`。** 使用默认配置时，它等价于在 0、1 号卡运行[下方带有 `--use-replayssm` 的原生命令](#upstream-replayssm)。在配置文件中删除 `use_replayssm` 或将它设为 `false`，启动器就会省略该参数。可用 `bash scripts/install_serve.sh --variant native --plan` 检查实际参数。
 
-原生模式跳过本项目的插件注册、版本检查和缓存目录设置。默认稠密模型保持 vLLM 自身的监听地址和精度默认值。**原生服务可能监听外部网络接口**，请确认访问范围。若仅允许本机访问，在配置文件中显式设置 `"host": "127.0.0.1"`。
+原生模式跳过本项目的插件注册、接口检查和缓存目录设置。默认稠密模型保持 vLLM 自身的监听地址和精度默认值。**原生服务可能监听外部网络接口**，请确认访问范围。若仅允许本机访问，在配置文件中显式设置 `"host": "127.0.0.1"`。
 
 <a id="upstream-replayssm"></a>
 
 ## 直接启动 vLLM 原有的 ReplaySSM
 
-先停止占用相同设备及端口的服务，直接调用上游的 `vllm serve --use-replayssm`。原版 vLLM-Ascend 0.34 不识别插件的 `replayssm_config`，下面的原生命令不传该字段。
+先停止占用相同设备及端口的服务，直接调用上游的 `vllm serve --use-replayssm`。下面的原生命令省略本项目专用的 `replayssm_config`。
 
 ```bash
 export MODEL_PATH=/mnt/share/weight/Qwen3.8-27B
@@ -193,7 +195,7 @@ cd New-ReplaySSM-Ascend
 git submodule update --init --jobs 4
 ```
 
-在 Linux x86-64 上，项目级 uv 环境使用 Python 3.12 和 CPU 版 vLLM 0.34.0、PyTorch 2.14.0、Triton 3.8.0。在独立的开发终端中执行以下命令。
+在 Linux x86-64 上，项目级 uv 环境使用 Python 3.12 和 CPU 版 vLLM 0.36.0、PyTorch 2.14.0、Triton 3.8.0。在独立的开发终端中执行以下命令。
 
 ```bash
 uv sync --locked
@@ -201,7 +203,7 @@ uv run --locked python -m replayssm_ascend.serve --plan
 bash scripts/test_cpu.sh
 ```
 
-CPU 脚本先检查缓冲区容量和写回条件，再并行运行单元测试与 Triton 解释器测试。它按可用 CPU 数和每个进程约 1 GiB 的可用内存分配任务，可用 `TEST_JOBS` 调整。结果保存在 `artifacts/`。兼容性测试通过 `git show` 读取指定提交，缺少 `reference/vllm-ascend` 时会跳过相关用例。
+CPU 脚本先检查缓冲区容量和写回条件，再并行运行单元测试与 Triton 解释器测试。它按可用 CPU 数和每个进程约 1 GiB 的可用内存分配任务，可用 `TEST_JOBS` 调整。结果保存在 `artifacts/`。测试固定使用 Triton 的 CPU 后端，直接读取已检出的上游源码，核对 A3 镜像所选版本、vLLM 子模块和 CPU 安装包。缺少参考源码时测试会报错。
 
 本地 CANN 9.3 [功能仿真](docs/simulation.md)使用独立的 `.venv-sim` 环境。加载 CANN 环境后执行以下命令。
 
@@ -218,7 +220,14 @@ bash scripts/test_simulator_matrix.sh
 | --- | --- | --- |
 | `reference/Ascend-Harness` | `5105f0866133cf5593baaa108eab8df6e86fefe5` | 开发指南、模板和补充检查 |
 | `reference/replayssm-flush-buffer-ysm` | `190368cd3df13bebf0cb8eb955c6336c38ccd788` | 回放内核、缓存布局和提交逻辑 |
-| `reference/vllm`（`v0.34.0`） | `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` | 第二版模型运行器、推测解码元数据和插件接口 |
-| `reference/vllm-ascend`（`releases/v0.34.0`） | `8c12664c734311932338b40358ce8237efa27ae3` | 昇腾 GDN 前向计算、工作进程和 Mooncake 传输接口 |
+| `reference/vllm`（`v0.36.0`） | `770a0d5eab903ce8c34f7fd24334cb190dabae94` | 第二版模型运行器、推测解码元数据和插件接口 |
+| `reference/vllm-ascend`（`main`） | `46cf39f63e4bcc1174e1a92524df0f2ab5b00073` | 昇腾 GDN 前向计算、工作进程和 Mooncake 传输接口 |
 
-运行服务不依赖 `reference/` 目录。更换昇腾版本前需重新检查接入点并运行兼容性测试。项目的 CannBot 工作流与 Ascend-Harness 核查方法见[项目验证说明](.harness/ReplaySSM.md)。许可条款见 [Apache-2.0 许可证](LICENSE)。
+## 手动更新开发基线
+
+1. 在开发机执行 `git -C reference/vllm-ascend fetch origin main` 和 `git -C reference/vllm-ascend switch --detach FETCH_HEAD`，记录新提交。
+2. 读取该提交的 `Dockerfile.a3`。优先使用非空的 `VLLM_COMMIT`，否则使用 `VLLM_TAG`。在 `reference/vllm` 中获取并检出这个提交或标签。
+3. 更新 `pyproject.toml` 中的 CPU 包和索引，执行 `uv lock`、`uv sync --locked`，再运行上面的 CPU 测试和 CANN 仿真。配套 CPU 包尚未发布时应保留上一次验证过的版本组合。
+4. 在配套 A3 环境对比两种运行模式的融合、分离服务。核对词元、图回放和 Mooncake 传输后，一起记录两个子模块提交、依赖锁文件和验证结果。
+
+运行服务不依赖 `reference/` 目录。项目的 CannBot 工作流与 Ascend-Harness 核查方法见[项目验证说明](.harness/ReplaySSM.md)。许可条款见 [Apache-2.0 许可证](LICENSE)。

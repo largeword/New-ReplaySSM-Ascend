@@ -1,14 +1,15 @@
-"""Exercise bindings with CPU tensors and vLLM 0.34's actual state descriptors."""
+"""Exercise bindings with CPU tensors and vLLM's actual state descriptors."""
 
+import importlib.util
 import sys
+from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
 from replayssm_ascend import plugin
-from replayssm_ascend.distributed.mooncake import check_layout, install_transfer
 from replayssm_ascend.integration import model
 from replayssm_ascend.worker import precopy
 
@@ -95,32 +96,56 @@ def test_reject_non_pull(kw):
         model.validate_deferred(cfg)
 
 
-def test_transfer_checks_precede_dma():
-    worker = NS(tp_size=4, block_shapes=[[(10, 16), (12, 128, 128), (128,)]], block_lens=[[320, 786432, 512]])
-    remote = NS(metadata_by_pcp_rank=[0], block_shapes=[worker.block_shapes[0].copy()], block_lens=worker.block_lens)
-    entries = {(0, 0): []}
-    recorder = Mock()
-    cls = type("Transfer", (), {"_append_mamba_transfer_addresses": recorder})
-    install_transfer(NS(MooncakeTransferAddressMixin=cls, MambaAttentionBackendEnum=NS(GDN_ATTN="GDN")))
-    args = [worker, NS(mamba_type="GDN"), 0, 0, 4, entries, remote, [], [], []]
-    cls._append_mamba_transfer_addresses(*args)
-    recorder.assert_called_once_with(*args)
-    with pytest.raises(ValueError, match="TP"):
-        check_layout(worker, remote, entries, 2)
-    remote.block_shapes[0][2] = (2, 64)
-    with pytest.raises(ValueError, match="geometry"):
-        cls._append_mamba_transfer_addresses(*args)
-    assert recorder.call_count == 1
+@pytest.fixture
+def ascend_worker(monkeypatch):
+    """Exercise both Mamba constructors without NPU or multimodal setup."""
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    path = (
+        Path(__file__).resolve().parents[2] / "reference/vllm-ascend/vllm_ascend/worker/v2/model_states/mamba_hybrid.py"
+    )
+
+    class AscendModelState(DefaultModelState):
+        __init__ = ModelState.__init__
+        finish_execution = Mock()
+
+    stubs = {
+        "ascend_config": NS(get_ascend_config=lambda: NS(xlite_graph_config=NS(enabled=False))),
+        "attention.gdn_attn_builder": NS(AscendGDNAttentionMetadataBuilder=object),
+        "utils": NS(model_uses_kimi_kda=None, model_uses_kpool_indexer=None),
+        "worker.v2.attn_utils": NS(build_attn_metadata=None),
+        "worker.v2.input_batch": NS(AscendInputBatch=object),
+        "worker.v2.kv_connector": NS(needs_mamba_state_copy_after_load=lambda _: True),
+        "worker.v2.model_states.default": NS(AscendModelState=AscendModelState),
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setitem(sys.modules, "vllm_ascend." + name, stub)
+    spec = importlib.util.spec_from_file_location("_ascend_mamba_worker", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    precopy.install_worker(module)
+    return module
 
 
-def test_bind_before_allocation_and_preserve_mrv2_ordering(monkeypatch):
+@pytest.mark.parametrize("mode", ["eager", "lazy", "native", "no-prefix"])
+def test_bind_before_allocation_and_preserve_mrv2_ordering(monkeypatch, ascend_worker, mode):
     from vllm.model_executor.layers.mamba.mamba_utils import get_conv_copy_spec, get_temporal_copy_spec
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import MambaSpec
-    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+    from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
-    monkeypatch.setattr(precopy, "use_gdn_deferred_flush", lambda _: True)
+    monkeypatch.setattr(precopy, "use_gdn_deferred_flush", lambda _: mode != "native")
     cfg = config()
+    cfg.scheduler_config = NS(max_num_seqs=3, max_num_batched_tokens=16)
+    cfg.model_config.get_inputs_embeds_size = lambda: 128
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.cache_config.enable_prefix_caching = mode != "no-prefix"
+    cfg.cache_config.use_kda_recoverssm = True
+    cfg.use_replayssm_trackers = False
+    cfg.num_spec_tokens_for_verification = 7
     layout = model.validate_deferred(cfg)
     kind = MambaAttentionBackendEnum.GDN_ATTN
     default = {kind: (get_conv_copy_spec, get_temporal_copy_spec)}
@@ -130,44 +155,65 @@ def test_bind_before_allocation_and_preserve_mrv2_ordering(monkeypatch):
         dtypes=(torch.bfloat16, torch.float32, torch.float32),
         mamba_type=kind,
     )
-    pages = [torch.zeros(3, *shape, dtype=dtype) for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)]
+    pages = spec.split_states(torch.zeros((3, 1, 1, spec.page_size_bytes), dtype=torch.int8))
     layer = NS(_gdn_replay_layout=layout, kv_cache=pages)
     cfg.compilation_config = NS(static_forward_context={"gdn": layer})
-    cache = NS(kv_cache_groups=[NS(layer_names=["gdn"], kv_cache_spec=spec)])
-
-    class Worker:
-        _align_mode = True
-        _mamba_state_copy_funcs = None
-        _mamba_spec = None
-        device = "cpu"
-        vllm_config = cfg
-        cache_config = cfg.cache_config
-        max_num_reqs = 3
-        model = NS(get_mamba_state_copy_funcs=lambda _: default)
-        initialize_kv_cache = MambaHybridModelState.initialize_kv_cache
-        _get_mamba_group_info = MambaHybridModelState._get_mamba_group_info
-
-        def _ensure_align_ctx(self, *args):
-            return self._mamba_ctx
-
-    precopy.install_worker(NS(AscendMambaHybridModelState=Worker))
-    worker = Worker()
+    manager = MambaManager.config(enable_prefix_caching=cfg.cache_config.enable_prefix_caching)
+    cache = KVCacheConfig(3, [], [KVCacheGroup({"gdn": spec}, manager, spec.block_size)])
+    worker = ascend_worker.AscendMambaHybridModelState(
+        cfg, NS(get_mamba_state_copy_funcs=lambda _: default), None, torch.device("cpu")
+    )
     table = torch.zeros((3, 8), dtype=torch.int32)
-    worker.initialize_kv_cache(cache, NS(block_tables=[NS(gpu=table)], input_block_tables=[table]))
-    ctx = worker._mamba_ctx
+    if mode == "lazy":
+        ctx = worker._ensure_align_ctx(cache, [0], (table,))
+    else:
+        worker.initialize_kv_cache(cache, NS(block_tables=[NS(gpu=table)], input_block_tables=[table]))
+        if mode == "no-prefix":
+            assert not hasattr(worker, "_mamba_ctx")
+            return
+        ctx = worker._mamba_ctx
     assert len(default[kind]) == 2
+    if mode == "native":
+        assert type(ctx) is MambaSpecDecodeGPUContext
+        assert ctx.num_states == 2
+        return
     assert len(worker._mamba_state_copy_funcs[kind]) == 3
     assert ctx.is_initialized and ctx.num_states == 3 and ctx.mamba_group_ids == [0]
     assert ctx.state_base_addrs.tolist() == [page.data_ptr() for page in pages]
     assert ctx.state_inner_sizes.tolist() == [2560, 12 * 128 * 128, layout.storage_elements]
-    assert ctx._gdn_replay_precopy[0].tolist() == [0, 1, 2]
-    assert ctx._gdn_replay_precopy[1] == (7, 12, 4, 129, 128, 8, 1808, 21704, 1792)
-    assert ctx.run_fused_precopy.__func__ is precopy._run_precopy
-    assert worker._ensure_align_ctx(cache, [0], ()) is ctx
+    assert ctx.state_kinds.tolist() == [0, 1, 2]
+    assert ctx.geometry == (7, 12, 4, 129, 128, 8, 1808, 21704, 1792)
+    assert worker._ensure_align_ctx(cache, [0], ()) is ctx is worker._mamba_ctx
+
+    # Bulk transfer must finish before pre-copy. A failed step discards its copy.
+    ascend_worker.has_kv_transfer_group = lambda: True
+    ascend_worker.get_kv_transfer_group = lambda: NS()
+    ascend_worker.preprocess_mamba_align_fused_kernel = MagicMock()
+    kernel = MagicMock()
+    monkeypatch.setattr(precopy, "precopy_mamba_align_fused_kernel", kernel)
+    launch = kernel.__getitem__.return_value
+    batch = NS(num_reqs=2, idx_mapping=torch.arange(2), query_start_loc=torch.arange(3))
+    worker.preprocess_state(batch, (table,), cache, torch.zeros(2))
+    launch.assert_not_called()
+    worker.copy_state_after_kv_load()
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["gdn_state_kind_ptr"] is ctx.state_kinds
+    worker.preprocess_state(batch, (table,), cache, torch.zeros(2))
+    worker.finish_execution(failed=True)
+    worker.copy_state_after_kv_load()
+    launch.assert_called_once()
+
+    # The fused service has no connector and copies in preprocess_state itself.
+    ascend_worker.has_kv_transfer_group = lambda: False
+    launch.reset_mock()
+    worker.preprocess_state(batch, (table,), cache, torch.zeros(2))
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["gdn_state_kind_ptr"] is ctx.state_kinds
 
 
 @pytest.mark.parametrize("component", [0, 1, 2])
-def test_commit_tables_cannot_outlive_page_binding(monkeypatch, component):
+@pytest.mark.parametrize("in_place", [False, True])
+def test_commit_tables_cannot_outlive_page_binding(monkeypatch, component, in_place):
     from replayssm_ascend.attention import recoverssm_gdn
     from replayssm_ascend.integration.hooks import get_context
 
@@ -190,6 +236,10 @@ def test_commit_tables_cannot_outlive_page_binding(monkeypatch, component):
     ctx = get_context(builder)
     assert ctx.commit_plan.capacity == 8
     assert get_context(builder) is ctx
-    layer.kv_cache[component] = layer.kv_cache[component].clone()
+    replacement = layer.kv_cache[component].clone()
+    if in_place:
+        layer.kv_cache[component].set_(replacement)
+    else:
+        layer.kv_cache[component] = replacement
     with pytest.raises(RuntimeError, match="cache rebound"):
         get_context(builder)

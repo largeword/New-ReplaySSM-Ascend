@@ -40,9 +40,26 @@ class GDNRecoverSSMLayerCache:
     replay_base_addr: int
     replay_block_stride: int
     num_key_heads: int
+    source_conv: torch.Tensor = field(repr=False)
+    source_replay: torch.Tensor = field(repr=False)
     replay_layout: GDNReplayLayout | None = None
     pending_lens: torch.Tensor | None = None
     replay_keys: torch.Tensor | None = None
+
+    def matches(self, layer: Any) -> bool:
+        # Compare the original bound views before convolution transpose and
+        # replay unpacking. A new view can alias the address with new strides.
+        conv, checkpoint, replay = layer.kv_cache
+        # set_() can replace storage without changing the Python tensor object.
+        replay_addr = self.pending_lens.data_ptr() if self.pending_lens is not None else self.replay_base_addr
+        return (
+            conv is self.source_conv
+            and checkpoint is self.checkpoint
+            and replay is self.source_replay
+            and conv.data_ptr() == self.conv_base_addr
+            and checkpoint.data_ptr() == self.checkpoint_base_addr
+            and replay.data_ptr() == replay_addr
+        )
 
     @classmethod
     def from_layer(cls, layer: Any) -> "GDNRecoverSSMLayerCache":
@@ -60,6 +77,8 @@ class GDNRecoverSSMLayerCache:
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         return cls(
+            source_conv=layer.kv_cache[0],
+            source_replay=layer.kv_cache[2],
             conv=conv,
             conv_base_addr=conv.data_ptr(),
             conv_block_stride=conv.stride(0),

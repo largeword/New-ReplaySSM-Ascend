@@ -243,7 +243,7 @@ def test_split_matches_cache_and_window_across_roles():
     ):
         assert config["max_num_batched_tokens"] == 16384
         assert config["speculative_config"] == load_config()["speculative_config"]
-        assert config["enable_prefix_caching"] is False and config["mamba_cache_mode"] == "none"
+        assert config["enable_prefix_caching"] is False and "mamba_cache_mode" not in config
         assert config["kv_transfer_config"] == {
             "kv_connector": "MooncakeConnectorV2",
             "kv_connector_extra_config": {name: {"dp_size": 1, "tp_size": 2} for name in ("prefill", "decode")},
@@ -268,7 +268,7 @@ def test_split_matches_cache_and_window_across_roles():
         ("dtype", "float16", "bfloat16"),
         ("mamba_cache_dtype", "float32", "convolution"),
         ("mamba_ssm_cache_dtype", "bfloat16", "float32"),
-        ("enable_prefix_caching", False, "mamba_cache_mode"),
+        ("mamba_cache_mode", "none", "mamba_cache_mode"),
         ("enable_prefix_caching", "false", "boolean"),
         ("tensor_parallel_size", 4, "devices"),
         ("devices", [0, 0], "devices"),
@@ -425,7 +425,6 @@ assert "vllm" not in sys.modules
 
 
 def test_real_vllm_serve_parser(tmp_path: Path):
-    pytest.importorskip("vllm")
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 

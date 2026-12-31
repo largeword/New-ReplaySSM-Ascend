@@ -3,7 +3,6 @@
 """Bind a three-component copy only to the active GDN model's MRv2 context."""
 
 from functools import wraps
-from types import MethodType
 
 import torch
 
@@ -17,39 +16,51 @@ from replayssm_ascend.kernels.mamba.precopy import (
 from replayssm_ascend.layout import GDNReplayLayout
 
 
-def _run_precopy(ctx, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping):
-    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+class _GDNPrecopyContext:
+    """Keep vLLM's slotted context and its captured buffers local to this worker."""
 
-    if not ctx.is_initialized or num_reqs == 0:
-        return
-    # Match the pinned Ascend launch even before the global MRv2 patch runs.
-    # The upstream 16-tile grid can exceed the A3 coreDim limit.
-    tiles = 1
-    kinds, geometry = ctx._gdn_replay_precopy
-    precopy_mamba_align_fused_kernel[(num_reqs, ctx.num_states, tiles)](
-        state_idx_gpu,
-        src_col_gpu,
-        token_bias_gpu,
-        ctx.block_table_ptrs,
-        ctx.block_table_stride_req,
-        ctx.state_base_addrs,
-        ctx.state_block_strides,
-        ctx.state_elem_sizes,
-        ctx.state_inner_sizes,
-        ctx.state_conv_widths,
-        ctx.state_group_indices,
-        ctx.state_dim_row_count,
-        ctx.state_dim_row_stride,
-        idx_mapping,
-        num_reqs,
-        COPY_BLOCK_SIZE=1024,
-        CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
-        HAS_IDX_MAPPING=idx_mapping is not None,
-        ZERO_TEMPORAL_TOKEN_BIAS=ctx.replayssm is not None,
-        TEMPORAL_TILES=tiles,
-        gdn_state_kind_ptr=kinds,
-        GDN_REPLAY_GEOMETRY=geometry,
-    )
+    __slots__ = ("_ctx", "state_kinds", "geometry")
+
+    def __init__(self, ctx, state_kinds, geometry):
+        self._ctx = ctx
+        self.state_kinds = state_kinds
+        self.geometry = geometry
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    def run_fused_precopy(self, num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping):
+        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+        ctx = self._ctx
+        if not ctx.is_initialized or num_reqs == 0:
+            return
+        # The upstream 16-tile grid can exceed the A3 coreDim limit.
+        tiles = 1
+        precopy_mamba_align_fused_kernel[(num_reqs, ctx.num_states, tiles)](
+            state_idx_gpu,
+            src_col_gpu,
+            token_bias_gpu,
+            ctx.block_table_ptrs,
+            ctx.block_table_stride_req,
+            ctx.state_base_addrs,
+            ctx.state_block_strides,
+            ctx.state_elem_sizes,
+            ctx.state_inner_sizes,
+            ctx.state_conv_widths,
+            ctx.state_group_indices,
+            ctx.state_dim_row_count,
+            ctx.state_dim_row_stride,
+            idx_mapping,
+            num_reqs,
+            COPY_BLOCK_SIZE=1024,
+            CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+            HAS_IDX_MAPPING=idx_mapping is not None,
+            ZERO_TEMPORAL_TOKEN_BIAS=ctx.replayssm is not None,
+            TEMPORAL_TILES=tiles,
+            gdn_state_kind_ptr=self.state_kinds,
+            GDN_REPLAY_GEOMETRY=self.geometry,
+        )
 
 
 def _bind_descriptors(state, cache_config):
@@ -75,8 +86,8 @@ def _bind_precopy(state, ctx, cache_config):
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.worker import mamba_utils
 
-    if ctx is None or not ctx.is_initialized or hasattr(ctx, "_gdn_replay_precopy"):
-        return
+    if ctx is None or not ctx.is_initialized or isinstance(ctx, _GDNPrecopyContext):
+        return ctx
     layers = state.vllm_config.compilation_config.static_forward_context
     kinds = []
     layout = None
@@ -110,9 +121,7 @@ def _bind_precopy(state, ctx, cache_config):
         layout.keys_offset_elements,
         layout.key_head_stride_elements,
     )
-    ctx._gdn_replay_precopy = (torch.tensor(kinds, dtype=torch.int32, device=state.device), geometry)
-    # Keep the release's post-Mooncake copy ordering, graph state and exception cleanup.
-    ctx.run_fused_precopy = MethodType(_run_precopy, ctx)
+    return _GDNPrecopyContext(ctx, torch.tensor(kinds, dtype=torch.int32, device=state.device), geometry)
 
 
 def install_worker(module):
@@ -122,23 +131,23 @@ def install_worker(module):
 
     @wraps(init)
     def initialize(self, kv_cache_config, block_tables):
-        enabled = self._align_mode and use_gdn_deferred_flush(self.vllm_config)
+        enabled = self.mamba_prefix_caching and use_gdn_deferred_flush(self.vllm_config)
         if enabled:
             _bind_descriptors(self, kv_cache_config)
         result = init(self, kv_cache_config, block_tables)
         if enabled:
-            _bind_precopy(self, self._mamba_ctx, kv_cache_config)
+            self._mamba_ctx = _bind_precopy(self, self._mamba_ctx, kv_cache_config)
         return result
 
     @wraps(ensure)
     def ensure_context(self, kv_cache_config, mamba_group_ids, block_tables):
-        enabled = use_gdn_deferred_flush(self.vllm_config)
-        if enabled:
-            _bind_descriptors(self, kv_cache_config)
+        if isinstance(self._mamba_ctx, _GDNPrecopyContext) or not use_gdn_deferred_flush(self.vllm_config):
+            return ensure(self, kv_cache_config, mamba_group_ids, block_tables)
+        _bind_descriptors(self, kv_cache_config)
         ctx = ensure(self, kv_cache_config, mamba_group_ids, block_tables)
-        if enabled:
-            _bind_precopy(self, ctx, kv_cache_config)
-        return ctx
+        # Ascend saves this object for a delayed bulk copy after Mooncake loads.
+        self._mamba_ctx = _bind_precopy(self, ctx, kv_cache_config)
+        return self._mamba_ctx
 
     cls.initialize_kv_cache = initialize
     cls._ensure_align_ctx = ensure_context

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Extend the pinned Ascend GDN descriptors before KV planning."""
+"""Extend Ascend's GDN descriptors before KV cache planning."""
 
 from functools import wraps
 

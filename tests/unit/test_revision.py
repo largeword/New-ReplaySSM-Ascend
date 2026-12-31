@@ -35,3 +35,25 @@ def test_linked_worktree_reads_packed_and_loose_refs(tmp_path):
     branch.parent.mkdir(parents=True)
     branch.write_text(f"{current}\n")
     assert git_commit(checkout) == current
+
+
+def test_candidate_cache_tracks_editable_upstream_commits_and_wheels(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from replayssm_ascend import _revision, serve
+
+    def spec(package):
+        return SimpleNamespace(origin=str(tmp_path / package / package / "__init__.py"))
+
+    monkeypatch.setattr(_revision.util, "find_spec", spec)
+    wheel = tmp_path / "vllm/vllm"
+    wheel.mkdir(parents=True)
+    (wheel / "_version.py").write_text("__commit_id__ = commit_id = 'g123456789'\nraise AssertionError()")
+    git = tmp_path / "vllm_ascend/.git"
+    git.mkdir(parents=True)
+    (git / "HEAD").write_text("b" * 40)
+    versions = _revision.upstream_revisions()
+    assert "vllm_commit=123456789" in versions and "ascend_commit=" + "b" * 40 in versions
+    key = serve._cache_key({}, "candidate", "fused")
+    (git / "HEAD").write_text("c" * 40)
+    assert key != serve._cache_key({}, "candidate", "fused")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Small, release-specific replacements for the existing GDN hooks."""
+"""Bind the deferred layout to Ascend's GDN hooks in candidate processes."""
 
 import logging
 from functools import wraps
@@ -14,7 +14,7 @@ log = logging.getLogger("replayssm_ascend")
 
 
 def install_ascend_config(module):
-    # Ascend 0.34 forwards additional_config to a strict Pydantic dataclass.
+    # Ascend forwards additional_config to a strict Pydantic dataclass.
     # Consume only our keyword, leaving VllmConfig intact for worker cache planning.
     original = module.AscendConfig.__init__
 
@@ -49,7 +49,12 @@ def install_qwen(module):
     from vllm_ascend.attention import gdn
 
     verify_module(gdn)
-    from ..attention.gdn import _forward_core
+    try:
+        from ..attention.gdn import _forward_core
+    except ImportError as exc:
+        if exc.name != gdn.__name__:
+            raise
+        raise RuntimeError(f"Incompatible Ascend module {gdn.__name__}: {exc}") from exc
 
     refresh_model_alias(module)
     target = module._GDN_PATCH_TARGET
@@ -76,7 +81,7 @@ def install_qwen(module):
 
     @wraps(core)
     def forward(self, *args, **kwargs):
-        if not getattr(self, "use_gdn_recoverssm", False):
+        if getattr(self, "_gdn_replay_layout", None) is None:
             return core(self, *args, **kwargs)
         return _forward_core(self, *args, **kwargs)
 
@@ -106,22 +111,28 @@ def get_context(self):
         # These addresses are also captured in MRv2 copy and graph state.
         # Replacing just the Python views would leave captured writes stale.
         for name, cache in zip(self.layer_names, self._context.layer_caches, strict=True):
-            conv, checkpoint, replay = layers[name].kv_cache
-            header = cache.pending_lens if cache.pending_lens is not None else cache.replay
-            if (
-                conv.data_ptr() != cache.conv_base_addr
-                or checkpoint.data_ptr() != cache.checkpoint_base_addr
-                or replay.data_ptr() != header.data_ptr()
-            ):
+            if not cache.matches(layers[name]):
                 raise RuntimeError(f"GDN cache rebound for {name}; rebuild MRv2 metadata and recapture graphs")
     return self._context
 
 
 def install_metadata(module):
     metadata = module.AscendGDNRecoverSSMMetadata
+    builder = module.AscendGDNRecoverSSMMetadataBuilder
+    original_commit = metadata.commit_recoverssm_state
+    original_context = builder._get_context
 
-    @wraps(metadata.commit_recoverssm_state)
+    @wraps(original_context)
+    def context(self):
+        layers = self.vllm_config.compilation_config.static_forward_context
+        if getattr(layers[self.layer_names[0]], "_gdn_replay_layout", None) is None:
+            return original_context(self)
+        return get_context(self)
+
+    @wraps(original_commit)
     def commit_recoverssm_state(self, num_accepted_tokens):
+        if not getattr(self.recoverssm_context, "defer_flush", False):
+            return original_commit(self, num_accepted_tokens)
         commit = self.recoverssm_commit
         if commit is None:
             return None
@@ -150,4 +161,4 @@ def install_metadata(module):
         )
 
     metadata.commit_recoverssm_state = commit_recoverssm_state
-    module.AscendGDNRecoverSSMMetadataBuilder._get_context = get_context
+    builder._get_context = context

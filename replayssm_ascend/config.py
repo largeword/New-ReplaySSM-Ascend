@@ -217,13 +217,13 @@ def load_config(
             "model",
             "devices",
             "enable_prefix_caching",
-            "mamba_cache_mode",
             "speculative_config",
             "compilation_config",
             "enforce_eager",
         },
         (
             "use_replayssm",
+            "mamba_cache_mode",
             "additional_config",
             *OPTIONAL_SCALAR_ARGS,
             *OPTIONAL_FLAGS,
@@ -274,7 +274,8 @@ def load_config(
         if name in config and type(config[name]) is not bool:
             raise ValueError(f"{name} must be boolean")
     mode = "align" if config["enable_prefix_caching"] else "none"
-    if config["mamba_cache_mode"] != mode:
+    # Older JSON profiles may include this redundant local hint. Never forward it.
+    if config.pop("mamba_cache_mode", mode) != mode:
         raise ValueError(f"mamba_cache_mode must be {mode} for the configured prefix policy")
     spec = config["speculative_config"]
     _fields(spec, "speculative_config", {"method", "num_speculative_tokens"})
@@ -331,7 +332,6 @@ def resolve_launch(config: dict, variant: str | None) -> tuple[str, dict, list[s
     for name in (*SCALAR_ARGS, *OPTIONAL_SCALAR_ARGS):
         if name in config:
             args.extend(("--" + name.replace("_", "-"), str(config[name])))
-    # vLLM 0.34 derives Mamba cache mode from prefix caching. The old mode flag is ignored.
     for name in ("enable_prefix_caching", *OPTIONAL_FLAGS):
         if name in config:
             args.append(("--" if config[name] else "--no-") + name.replace("_", "-"))

@@ -6,7 +6,6 @@
   "tensor_parallel_size": 2,
   "data_parallel_size": 1,
   "enable_prefix_caching": false,
-  "mamba_cache_mode": "none",
   "use_replayssm": true,
   "additional_config": {
     "replayssm_config": {"defer_flush": true},

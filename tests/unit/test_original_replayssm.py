@@ -94,7 +94,6 @@ def _probe_original_cli():
                 mamba_cache_dtype=args.mamba_cache_dtype,
                 mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
                 enable_prefix_caching=args.enable_prefix_caching,
-                mamba_cache_mode="align",
             ),
             parallel_config=NS(
                 tensor_parallel_size=args.tensor_parallel_size,
