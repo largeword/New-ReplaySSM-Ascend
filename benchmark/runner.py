@@ -1,0 +1,285 @@
+"""Run the installed AISBench CLI in its own process group and monitor vLLM."""
+
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from collections import Counter
+from contextlib import suppress
+from dataclasses import replace
+from importlib.util import find_spec
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from config import Settings
+
+from .datasets import SOURCE, prepare
+from .legacy import append_legacy
+from .metrics import Sampler, cache_delta, cache_snapshot, check_model, print_cache
+from .native import read_result
+from .report import Report, write_json
+from .search import search
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Native logs use ANSI colors even on pipes. Keep the bytes in the log only.
+_ESCAPE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][A-Za-z0-9]|[@-Z\\-_])")
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean_line(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+    # tqdm can emit many carriage-return frames before a newline.
+    line = _CONTROLS.sub("", _ESCAPE.sub("", text.rsplit("\r", 1)[-1])).rstrip()
+    if "Can't set cursor because of" in line or re.search(r"\d+%\|.*\|\s*\d+/", line):
+        return ""
+    return line
+
+
+def execute(
+    command: list[str],
+    work: Path,
+    host: str,
+    *,
+    warmup: bool,
+    dataset: Path | None = None,
+    api_key: str = "",
+    output: Path | None = None,
+) -> None:
+    work.mkdir(parents=True, exist_ok=False)
+    log_path = work / "aisbench.log"
+    env = os.environ.copy()
+    if api_key:
+        env["AISBENCH_API_KEY"] = api_key
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+    if dataset:
+        # The installed GSM8K loader expects both files, even for zero-shot inference.
+        cache = work / "cache"
+        gsm = cache / "ais_bench" / "datasets" / "gsm8k"
+        gsm.mkdir(parents=True)
+        (gsm / "train.jsonl").touch()
+        (gsm / "test.jsonl").symlink_to(dataset.resolve())
+        env["AIS_BENCH_DATASETS_CACHE"] = str(cache)
+    env["no_proxy"] = env["NO_PROXY"] = ",".join(
+        filter(None, (host, env.get("no_proxy"), env.get("NO_PROXY")))
+    )
+    env.update(TERM="dumb", NO_COLOR="1", TQDM_DISABLE="1", PYTHONDONTWRITEBYTECODE="1")
+    if output:
+        latest = output / "aisbench.log"
+        latest.unlink(missing_ok=True)
+        latest.symlink_to(log_path.relative_to(output))
+    with (
+        log_path.open("wb") as log,
+        (output / "aisbench_all.log" if output else Path(os.devnull)).open("ab") as combined,
+    ):
+        if output:
+            combined.write(f"\n====== {work.relative_to(output)} ======\n".encode())
+        process = subprocess.Popen(
+            command,
+            cwd=work,
+            env=env,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            display = False
+            with process.stdout as pipe:
+                for raw in pipe:
+                    if api_key:
+                        raw = raw.replace(api_key.encode(), b"<redacted>")
+                    combined.write(raw)
+                    combined.flush()
+                    log.write(raw)
+                    log.flush()
+                    line = clean_line(raw)
+                    if not line:
+                        continue
+                    if "Performance Results of task" in line and not warmup:
+                        display = True
+                    if any(tag in line for tag in ("[ERROR", "[CRITICAL", "Traceback")):
+                        display = True
+                    # The native monitor redraws a dashboard and transiently warns
+                    # before its status file exists. Keep it in the raw log.
+                    if "Failed to read status file" in line and "[Errno 2]" in line:
+                        continue
+                    if display or "[WARNING]" in line:
+                        print(line, flush=True)
+            if process.wait():
+                raise RuntimeError(f"AISBench exited with {process.returncode}. See {log_path}")
+        except BaseException:
+            # This session only contains the benchmark and its local workers.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=3)
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+
+
+def command(
+    cfg: Settings, work: Path, batch: int, count: int, warmups: int, *, salt: str | None = None
+) -> list[str]:
+    synthetic = cfg.dataset_type == "synthetic"
+    generation = {"temperature": 0.01 if synthetic else 0, "ignore_eos": True}
+    if salt or cfg.warmup_mode == "isolated":
+        generation["cache_salt"] = salt or secrets.token_urlsafe(32)
+    if cfg.enable_think:
+        generation["chat_template_kwargs"] = {"enable_thinking": True}
+    # fmt: off
+    args = [
+        sys.executable, "-u", "-m", "ais_bench.benchmark.cli.main",
+        "--mode", "perf", "--summarizer", "default_perf", "--debug",
+        "--models", "replay_auth" if cfg.api_key else "vllm_api_stream_chat",
+        "--datasets", "synthetic_gen_tokenid" if synthetic else "gsm8k_gen_0_shot_cot_str_perf",
+        "--stream", "--request-rate", str(cfg.request_rate), "--no-use-timestamp", "--retry", "1",
+        "--host-ip", cfg.host_ip, "--host-port", str(cfg.host_port),
+        "--model-name", cfg.model_name, "--path", str(cfg.path), "--work-dir", str(work),
+        "--max-out-len", str(cfg.output_len), "--generation-kwargs", json.dumps(generation),
+        "--batch-size", str(batch), "--num-prompts", str(count), "--num-warmups", str(warmups),
+    ]
+    if synthetic:
+        args.extend(["--tokenid-config-request-size", str(cfg.input_len),
+                     "--tokenid-config-prefix-len", str(cfg.prefix_len), "--request-count", str(count)])
+    # fmt: on
+    if cfg.url:
+        args.extend(["--url", cfg.url])
+    if cfg.api_key:
+        args.extend(["--config-dir", str(ROOT / "client_configs")])
+    return args
+
+
+def run(cfg: Settings) -> int:
+    if find_spec("ais_bench") is None:
+        raise RuntimeError(
+            f"当前解释器 {sys.executable} 找不到 AISBench，请切换到已安装 AISBench 的 vLLM 环境"
+        )
+    if not cfg.path.is_dir() or not next(cfg.path.rglob("tokenizer_config.json"), None):
+        raise ValueError(f"请用 --path 指定含 tokenizer_config.json 的本地模型目录，当前为 {cfg.path}")
+    if cfg.work_dir.is_relative_to(SOURCE.parent):
+        raise ValueError("请将输出目录放在 reference 之外")
+    host = urlsplit(cfg.base_url).hostname
+    check_model(cfg.base_url, cfg.model_name, cfg.api_key)
+    endpoints = {"fused": cfg.base_url}
+    if cfg.pd_split:
+        endpoints = {
+            "prefill": f"http://{cfg.prefill_host or host}:{cfg.prefill_port}",
+            "decode": f"http://{cfg.decode_host or host}:{cfg.decode_port}",
+        }
+    report = Report(cfg, ROOT, SOURCE, endpoints)
+    attempts = Counter()
+
+    def snapshot():
+        return cache_snapshot(endpoints, cfg.model_name, cfg.pod_info, cfg.api_key)
+
+    def invoke(work, stage, size, count, source, *, warmup, salt=None):
+        native = not warmup and not stage.prefix_test and stage.warmup_mode == "native"
+        args = command(stage, work, size, count, stage.num_warmups if native else 0, salt=salt)
+        before = snapshot()
+        execute(
+            args, work, host, warmup=warmup, dataset=source, api_key=stage.api_key, output=report.directory
+        )
+        after = snapshot()
+        delta = cache_delta(before, after)
+        write_json(work / "cache.json", {"before": before, "after": after, "delta": delta})
+        if stage.dataset_type == "prefix_cache" or stage.prefix_len:
+            print_cache(delta)
+        result = read_result(
+            work,
+            requests=count,
+            batch_size=size,
+            ttft_stat=cfg.ttft_stat,
+            tpot_stat=cfg.tpot_stat,
+            single_token=stage.output_len == 1,
+        )
+        return result, delta
+
+    def probe(batch: int) -> int | None:
+        if attempts:
+            time.sleep(cfg.cooldown)
+        attempts[batch] += 1
+        trial = report.directory / f"bs_{batch}_run_{attempts[batch]}"
+        trial.mkdir()
+        count = data.count if data else (cfg.num_prompts or 4 * batch)
+        source = data.full if data else None
+        title = f"[BS {batch} · 第 {attempts[batch]} 轮]"
+        sampler = Sampler(endpoints, cfg.model_name, cfg.interval_ms, cfg.api_key)
+        sampler.preflight()
+        salt = None
+        if cfg.prefix_test:
+            n = data.warmup_count
+            size = min(n, cfg.prefix_num if cfg.dp == 1 else cfg.dp)
+            length = cfg.warmup_output_len if cfg.warmup_output_len > 0 else cfg.output_len
+            stage = replace(cfg, output_len=length, request_rate=0)
+            # The prefix provider and consumer share an isolated cache namespace within this trial.
+            salt = secrets.token_urlsafe(32)
+            print(f"{title} 前缀测试预热 {n} 条，输出 {length} token", flush=True)
+            invoke(trial / "warmup", stage, size, n, data.warmup, warmup=True, salt=salt)
+            sampler.preflight()
+        elif cfg.warmup_mode == "isolated" and cfg.num_warmups:
+            n = min(cfg.num_warmups, count) if data else cfg.num_warmups
+            print(f"{title} 独立预热 {n} 条", flush=True)
+            invoke(trial / "warmup", cfg, min(batch, n), n, source, warmup=True)
+            sampler.preflight()
+        print(f"{title} 正式压测 {count} 条，日志 {trial / 'aisbench/aisbench.log'}", flush=True)
+        try:
+            with sampler:
+                result, cache = invoke(trial / "aisbench", cfg, batch, count, source, warmup=False, salt=salt)
+        finally:
+            sampler.save(trial / "metrics.jsonl")
+        try:
+            stats = sampler.summarize(result.start, result.end)
+        except RuntimeError as exc:
+            if cfg.searching:
+                raise
+            print(f"警告，固定并发未取得有效运行峰值，{exc}")
+            stats = {role: {"running_peak": None, "waiting_peak": None} for role in endpoints}
+        for role, values in stats.items():
+            for tier, name in (("hbm", "prefix_cache"), ("external", "external_prefix_cache")):
+                counters = cache[role][tier]
+                for metric in ("queries", "hits", "hit_rate"):
+                    values[f"{name}_{metric}"] = counters[metric] if counters else None
+        peak = report.record(batch, attempts[batch], count, result, stats)
+        append_legacy(
+            report.directory / "aisbench_result.csv",
+            result,
+            cfg.path,
+            cfg.request_rate,
+            cfg.npu_num,
+            data.repeat_rate if data else cfg.prefix_len / cfg.input_len,
+        )
+        status = ("PASS" if peak else "FAIL") if cfg.searching else "完成"
+        tpot = f"{result.tpot_ms:g} ms" if result.tpot_ms is not None else "N/A"
+        running = stats[report.role]["running_peak"]
+        print(
+            f"{title} {status} · running {running if running is not None else 'N/A'} · "
+            f"TTFT {result.ttft_ms:g} ms · TPOT {tpot}",
+            flush=True,
+        )
+        return peak
+
+    try:
+        data = prepare(cfg, report.directory) if cfg.dataset_type != "synthetic" else None
+        if data:
+            print(f"GSM8K 正式数据 {data.count} 条，全部轮次复用 {data.full}", flush=True)
+        winner = None
+        if cfg.searching:
+            winner = search(cfg.min_batch_size, cfg.max_batch_size, cfg.search, probe)
+        else:
+            for _ in range(cfg.repeat):
+                probe(cfg.concurrency)
+    except KeyboardInterrupt:
+        report.save("interrupted")
+        raise
+    except Exception as exc:
+        report.save("error", error=str(exc))
+        raise
+    report.finish(winner)
+    return 0 if winner or not cfg.searching else 2

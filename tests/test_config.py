@@ -1,0 +1,204 @@
+import json
+from pathlib import Path
+
+import pytest
+
+import aisbench_test as cli
+from config import Settings
+
+LIMITS = ["--ttft-ms", "1000", "--tpot-ms", "30"]
+
+
+def test_defaults_and_manual_switches():
+    fused = cli.parse_args(LIMITS)
+    assert (fused.pd_split, fused.host_ip, fused.host_port, fused.model_name) == (
+        False,
+        "127.0.0.1",
+        1010,
+        "qwen3.8",
+    )
+    assert (fused.min_batch_size, fused.max_batch_size, fused.num_prompts) == (1, 64, None)
+    assert (fused.input_len, fused.output_len, fused.prefix_len) == (8192, 1024, 0)
+    assert (fused.ttft_stat, fused.tpot_stat) == ("Average", "Average")
+    assert (fused.warmup_mode, fused.search, fused.interval_ms, fused.cooldown) == (
+        "isolated",
+        "binary",
+        100,
+        5,
+    )
+    split = cli.parse_args([*LIMITS, "--pd-split", "--warmup-mode", "native", "--search", "full"])
+    assert (split.pd_split, split.prefill_port, split.decode_port, split.max_batch_size) == (
+        True,
+        9510,
+        8900,
+        32,
+    )
+    assert (split.warmup_mode, split.search) == ("native", "full")
+
+
+def test_fused_profile_and_priority(tmp_path, monkeypatch):
+    defaults = Settings(ttft_ms=700, tpot_ms=20, model_name="local", max_batch_size=8)
+    monkeypatch.setattr(cli, "Settings", lambda: defaults)
+    assert cli.parse_args([]).model_name == "local"
+    path = tmp_path / "target.json"
+    profile = {
+        "served_model_name": "qwen3.6",
+        "model": "/weights/moe",
+        "host": "0.0.0.0",
+        "port": 8989,
+        "max_num_seqs": 16,
+        "devices": [0, 1],
+        "additional_config": {"replayssm_config": {"defer_flush": True}},
+    }
+    path.write_text(json.dumps(profile))
+    assert cli.service_settings(path, None) == {
+        "pd_split": False,
+        "model_name": "qwen3.6",
+        "path": Path("/weights/moe"),
+        "host_ip": "127.0.0.1",
+        "host_port": 8989,
+        "max_batch_size": 16,
+    }
+    cfg = cli.parse_args(
+        [
+            "--config",
+            str(path),
+            "--ttft-ms",
+            "800",
+            "--ttft-stat",
+            "p99",
+            "--tpot-stat",
+            "Median",
+            "--host-port",
+            "9000",
+            "--max-batch-size",
+            "24",
+            "--path",
+            str(tmp_path),
+        ]
+    )
+    assert (cfg.ttft_ms, cfg.tpot_ms, cfg.ttft_stat, cfg.tpot_stat) == (800, 20, "P99", "Median")
+    assert (cfg.model_name, cfg.host_port, cfg.max_batch_size, cfg.path) == ("qwen3.6", 9000, 24, tmp_path)
+
+
+def test_split_profile_uses_decode_cap_and_proxy_port(tmp_path):
+    path = tmp_path / "target_pd_split.json"
+    profile = {
+        "host": "10.1.0.1",
+        "model": "/weights/dense",
+        "served_model_name": "qwen3.8",
+        "proxy": {"port": 8080, "script": "/server/proxy.py"},
+        "mooncake": {
+            "kv_connector": "MooncakeConnectorV2",
+            "prefill": {"port": 8300, "max_num_seqs": 60},
+            "decode": {"port": 8301, "max_num_seqs": 26, "host": "10.1.0.2"},
+        },
+    }
+    path.write_text(json.dumps(profile))
+    cfg = cli.parse_args([*LIMITS, "--config", str(path), "--prefill-port", "8302"])
+    assert cfg.pd_split and (cfg.host_ip, cfg.host_port) == ("10.1.0.1", 8080)
+    assert (cfg.prefill_port, cfg.decode_host, cfg.decode_port, cfg.max_batch_size) == (
+        8302,
+        "10.1.0.2",
+        8301,
+        26,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--ttft-ms", "1000"],
+        [*LIMITS, "--ttft-ms", "nan"],
+        [*LIMITS, "--tpot-ms", "0"],
+        [*LIMITS, "--ttft-stat", "p95"],
+        [*LIMITS, "--output-len", "1"],
+        [*LIMITS, "--input-len", "32", "--prefix-len", "33"],
+        [*LIMITS, "--host-port", "65536"],
+        [*LIMITS, "--min-batch-size", "65"],
+        [*LIMITS, "--num-prompts", "63"],
+        [*LIMITS, "--interval-ms", "0"],
+        [*LIMITS, "--cooldown", "inf"],
+    ],
+)
+def test_reject_invalid_settings(args):
+    with pytest.raises(SystemExit) as error:
+        cli.parse_args(args)
+    assert error.value.code == 2
+
+
+def test_reference_cli_and_search_upper_bound():
+    original = (
+        "--input_len 2048 --output_len 2048 --data_num 160 --concurrency 40 "
+        "--request_rate 10 --dataset_type prefix_cache --repeat_rate 50% --prefix_test --dp 2"
+    ).split()
+    cfg = cli.parse_args(original)
+    assert cfg.dataset_type == "prefix_cache" and cfg.prefix_test
+    assert cfg.num_prompts == 160 and cfg.concurrency == cfg.max_batch_size == 40
+    assert cfg.request_rate == 10 and cfg.repeat_rate == 0.5 and not cfg.searching
+    search = cli.parse_args([*original, "--ttft_ms", "1000", "--tpot_ms", "40", "--ttft_stat", "p90"])
+    assert search.searching and search.max_batch_size == 40 and search.ttft_stat == "P90"
+
+
+def test_reference_defaults_and_hyphen_aliases(tmp_path):
+    cfg = cli.parse_args("--concurrency 5 --output_len 1 --test_type stream --repeat 2".split())
+    assert cfg.dataset_type == "synthetic" and cfg.output_len == 1 and cfg.repeat == 2
+    assert not cfg.searching
+    generated = cli.parse_args(
+        [*LIMITS, "--dataset-type", "normal", "--data-num", "128", "--length-mix", "4k:50,8k:50"]
+    )
+    assert generated.num_prompts == 128 and generated.length_mix == "4k:50,8k:50"
+    source = tmp_path / "test.jsonl"
+    external = cli.parse_args([*LIMITS, "--dataset", str(source), "--url", "localhost:5123/"])
+    assert external.dataset_type == "normal" and external.dataset == source
+    assert external.base_url == "http://localhost:5123"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "--ttft_ms 10",
+        "--tpot_ms 10",
+        "--repeat 0",
+        "--request_rate -1",
+        "--npu_num 0",
+        "--repeat_rate 12%",
+        "--prefix_test",
+        "--dataset_type prefix_cache --prefix_seed 4",
+        "--dataset_type prefix_cache --repeat_rate 99% --input_len 32",
+        "--dataset_type prefix_cache --repeat_rate nan",
+        "--dataset_type normal --length_mean 20",
+        "--dataset_type normal --length_min 30 --length_max 20",
+        "--dataset_type prefix_cache --prefix_test --dataset test.jsonl",
+        "--dataset_type prefix_cache --dataset_prefix test.jsonl",
+        "--dataset_type normal --prefix-len 1",
+        "--dataset_type normal --length_std -1 --length_mean 10",
+        "--dataset_type prefix_cache --length_mix 2k:100 --repeat_rate 1",
+        "--dataset_type normal --length_mix 2k:100 --dataset file",
+        "--ttft-ms 5 --tpot-ms 10 --repeat 3",
+        "--output_len 0",
+        "--max_batch_size 2",
+        "--url http://key@host:8080",
+        "--dataset_type prefix_cache --prefix_num 0",
+    ],
+)
+def test_reference_invalid_combinations(args):
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--concurrency", "8", *args.split()])
+
+
+def test_prefix_seed_and_configure_by_editing_settings(monkeypatch):
+    defaults = Settings(
+        concurrency=8,
+        dataset_type="prefix_cache",
+        repeat_rate=1,
+        prefix_test=True,
+        prefix_seed=42,
+        url="http://example.test:81",
+    )
+    monkeypatch.setattr(cli, "Settings", lambda: defaults)
+    assert cli.parse_args([]).prefix_seed == 42
+    assert cli.parse_args(["--host_port", "1020"]).base_url == "http://127.0.0.1:1020"
+    assert cli.parse_args(LIMITS).max_batch_size == 8
+    assert cli.parse_args([*LIMITS, "--max_batch_size", "32"]).max_batch_size == 32
