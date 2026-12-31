@@ -14,7 +14,8 @@ def search(
     A valid latency miss returns None from run(). Measurement errors propagate.
     Two passes are required to win, and a miss on either attempt disqualifies
     that size. Keep the higher observed peak, breaking ties by smaller client
-    batch. Binary search assumes monotone latency compliance, not peak size.
+    batch. Both modes start at the requested upper limit. Binary search
+    assumes monotone latency compliance, not peak size.
     """
     if not 1 <= min_batch <= max_batch:
         raise ValueError("Expected 1 <= min_batch <= max_batch")
@@ -49,24 +50,22 @@ def search(
                     return size
             return min_batch - 1
 
-        low = min_batch
         if probe(high, confirm):
             return high
-        if not probe(low, confirm):
-            return min_batch - 1
+        low = min_batch - 1
         while high - low > 1:
-            mid = (low + high) // 2
-            if probe(mid, confirm):
+            # Halve until a size passes, then bisect the bracket. A custom
+            # minimum clamps the next probe without changing the halving rate.
+            mid = max(min_batch, high // 2) if low < min_batch else (low + high) // 2
+            if probe(mid) and (not confirm or probe(mid, confirm=True)):
                 low = mid
             else:
                 high = mid
         return low
 
     if mode == "full":
-        for size in range(min_batch, max_batch + 1):
+        for size in range(max_batch, min_batch - 1, -1):
             probe(size)
-    else:
-        probe(min_batch)
 
     limit = boundary(max_batch)
     if limit < max_batch:
@@ -76,8 +75,8 @@ def search(
     if not probe(limit, confirm=True):
         if limit == min_batch:
             return None
-        # After an unstable boundary, require two passes during the lower search.
-        limit = boundary(limit - 1, confirm=True)
+        # Reuse the cached miss as the upper bound and confirm every lower candidate.
+        limit = boundary(limit, confirm=True)
         probe(limit + 1, confirm=True)
 
     # A smaller client batch may have achieved a larger running peak. Confirm

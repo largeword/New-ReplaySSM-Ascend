@@ -188,7 +188,7 @@ def main():
             "--interval-ms", "20", "--cooldown", "0",
         ]
         if not args.fixed:
-            command += ["--ttft-ms", "30000", "--tpot-ms", "30000", "--min-batch-size", "2"]
+            command += ["--ttft-ms", "30000", "--tpot-ms", "30000"]
         if gsm8k:
             command += [
                 "--concurrency", "2", "--data_num", "4", "--input_len", "64", "--output_len", "1" if args.fixed else "5",

@@ -16,8 +16,9 @@ from benchmark.report import Report
 from config import Settings
 
 
-def test_progress_filter_keeps_tables_and_traceback(tmp_path, capsys):
+def test_redirected_output_keeps_logs_tables_and_traceback(tmp_path, capsys):
     raw = (
+        b"[INFO] loading data\n"
         b"\033[?25l\033[?1049h\033[2J\033[1;1H\r50%|#### | 5/10 [00:04]\r100%|####| 10/10 [00:07]\n"
         b"\033[32mPerformance Results of task [vllm/synthetic]:\033[0m\n"
         b"Performance Parameters  Stage  Average\n"
@@ -31,8 +32,45 @@ def test_progress_filter_keeps_tables_and_traceback(tmp_path, capsys):
     assert (work / "aisbench.log").read_bytes() == raw
     terminal = capsys.readouterr().out
     assert not any(noise in terminal for noise in ("\r", "\033", "100%", "####"))
+    assert "[INFO] loading data" in terminal
     assert "TTFT  total  88 ms" in terminal
     assert "ValueError: problem" in terminal
+
+
+def test_live_terminal_forwards_progress_before_newline(tmp_path, monkeypatch):
+    terminal = tmp_path / "terminal"
+    work = tmp_path / "warmup"
+    frame = b"[INFO] loading data\n\rProgress: 50%|#####     | 1/2\x1b[A"
+    finish = b"\rProgress: 100%|##########| 2/2\n"
+    code = f"""
+from pathlib import Path
+import os, sys, time
+assert os.environ['TERM'] == 'xterm-256color'
+assert 'TQDM_DISABLE' not in os.environ and 'NO_COLOR' not in os.environ
+sys.stderr.buffer.write({frame!r})
+sys.stderr.buffer.flush()
+deadline = time.monotonic() + 5
+while Path({str(terminal)!r}).read_bytes() != {frame!r}:
+    assert time.monotonic() < deadline, 'progress did not reach the terminal before newline'
+    time.sleep(0.01)
+sys.stdout.buffer.write({finish!r})
+"""
+    with terminal.open("w") as stream, monkeypatch.context() as env:
+        env.setattr(stream, "isatty", lambda: True)
+        env.setattr(sys, "stdout", stream)
+        env.setenv("TERM", "xterm-256color")
+        env.delenv("TQDM_DISABLE", raising=False)
+        env.delenv("NO_COLOR", raising=False)
+        runner.execute([sys.executable, "-c", code], work, "localhost", warmup=True, output=tmp_path)
+    assert terminal.read_bytes() == (work / "aisbench.log").read_bytes() == frame + finish
+    assert (tmp_path / "aisbench_all.log").read_bytes().endswith(frame + finish)
+
+
+def test_redaction_across_progress_frames():
+    chunks = [b"\rstart ", b"key-", b"key", b"-key-key-ke", b"y-key\n", b"ke"]
+    expected = b"".join(chunks).replace(b"key-key", b"<redacted>")
+    assert b"".join(runner._redact(chunks, b"key-key")) == expected
+    assert list(runner._redact(chunks, b"")) == chunks
 
 
 def test_benchmark_interrupt_only_stops_benchmark_group(tmp_path):
@@ -246,7 +284,7 @@ def test_full_search_reuses_snapshot_across_concurrencies(tmp_path, monkeypatch)
     monkeypatch.setattr(runner, "read_result", lambda work, **kwargs: Result(12, 4, 1, 2, work))
     assert runner.run(cfg) == 0
     assert len(snapshots) == 1
-    assert [item[0] for item in calls[1::2]] == [1, 2, 3, 3]
+    assert [item[0] for item in calls[1::2]] == [3, 2, 1, 3]
     assert len({item[-1] for item in calls}) == 4
     for warm, full in zip(calls[::2], calls[1::2]):
         assert warm[:3] == (2, 4, data.warmup)
@@ -321,5 +359,4 @@ def test_default_uses_only_formal_requests_for_reference_cli(tmp_path, monkeypat
     assert runner.run(cfg) == 0
     summary = json.loads(next(tmp_path.rglob("summary.json")).read_text())
     assert len(batches) == len(summary["rounds"])
-    assert batches[0] == (1 if limits else 32)
-    assert max(batches) == 32
+    assert batches == ([32, 32] if limits else [32])

@@ -201,7 +201,7 @@ def parse_args(argv=None) -> Settings:
 
     option("config", type=Path, help="可选的 vLLM 服务目标 JSON")
     option("pd_split", action=argparse.BooleanOptionalAction, help="通过 PD 代理压测并采集两个后端")
-    option("concurrency", type=int, help="固定并发。提供两个时延上限时用作搜索上限")
+    option("concurrency", type=int, help="固定并发。提供两个时延上限时先测此并发，并将其作为搜索上限")
     for metric in ("ttft", "tpot"):
         option(metric + "_ms", type=float, help=metric.upper() + " 毫秒上限")
         option(metric + "_stat", choices=STATS, type=str.title, help="AISBench 全程报告统计列")

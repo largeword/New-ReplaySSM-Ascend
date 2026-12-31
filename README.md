@@ -51,7 +51,7 @@ python3 aisbench_test.py --pd-split --ttft-ms 1000 --tpot-ms 30 \
 
 ### 选择运行模式
 
-仅设置 `concurrency` 时运行固定并发。设置 `ttft_ms` 和 `tpot_ms` 后进入搜索模式，此时 `concurrency` 指定搜索上限，`--repeat` 仅用于固定并发。把常用值写入 `config.py` 的 `Settings` 后可以直接执行 `python3 aisbench_test.py`。查看全部选项请运行 `python3 aisbench_test.py --help`，参数名支持连字符和下划线两种写法。
+仅设置 `concurrency` 时运行固定并发。设置 `ttft_ms` 和 `tpot_ms` 后进入搜索模式，此时 `concurrency` 指定首轮并发和搜索上限，`--repeat` 仅用于固定并发。把常用值写入 `config.py` 的 `Settings` 后可以直接执行 `python3 aisbench_test.py`。查看全部选项请运行 `python3 aisbench_test.py --help`，参数名支持连字符和下划线两种写法。
 
 ### 复用服务配置
 
@@ -112,10 +112,13 @@ python3 aisbench_test.py --dataset_type prefix_cache --prefix_test \
 ## 搜索与结果
 
 - 时延采用 AISBench 全程 `total` 统计。两项独立选择 `Average`（默认）、`Min`、`Max`、`Median`、`P75`、`P90`、`P99`。两项均不超过上限、正式请求全部成功且测量有效才算达标。
-- 默认 `--search binary` 假设延迟随并发大致单调，自动复测临界档。`--search full` 逐档扫描，适合存在波动的服务。候选档需两轮都通过，报告两轮较高的运行峰值。上限达标时可调高 `--max-batch-size` 继续测。
+- 默认 `--search binary` 假设时延随并发大致单调。先测 `--concurrency` 指定的上限，超限就逐次减半，奇数向下取整，最低测到 `--min-batch-size`。找到达标档后，在该档与上一档之间二分查找并复测临界档。例如上限为 32，若 32、16 超限，8 达标，下一档就测 12。若 32 首测和复测都达标，搜索到此结束。
+- `--search full` 从上限逐档降到下限，适合时延波动较大的服务。两种模式都要求候选档两轮达标，报告两轮较高的运行峰值。上限达标时可调高 `--concurrency` 继续测。
 - `--min-batch-size` 默认 1，默认上限为融合 64、分离 32，读取服务 JSON 时取融合或 Decode 的 `max_num_seqs`。`--request_rate` 默认 0，发送速率不限。`--cooldown` 默认 5 秒。
 - `Client BS` 是客户端的最大在途请求数。`Running` 取正式请求窗口内 `vllm:num_requests_running` 的采样峰值，同一时刻各引擎求和。`Waiting` 单列排队峰值。融合运行数包含预填充和解码，分离以 Decode 峰值排名，同时列出 Prefill 峰值。采样间隔默认 100 毫秒，短时峰值可能落在两个样本之间。若提示缺少有效运行样本，可减小 `--interval-ms` 或增加请求数。
 - 前缀命中率按阶段前后的计数器差值计算。每个节点按引擎分别计算本地 HBM 和外部缓存的命中与查询词元数，再按角色汇总。`POD_INFO` 可配置多个 `主机:端口`，覆盖融合或 Prefill 的缓存统计地址。`N/A` 表示缺少有效数据、计数器重置或没有查询。
+
+交互终端实时显示 AISBench 原生日志、动态进度条和结果表。标准输出重定向到文件或管道时保留普通日志和表格，去掉进度条刷新和光标控制字符。分轮日志和合并日志保留原始输出，密钥会被遮盖。
 
 结果位于 `artifacts/pd_fusion/` 或 `artifacts/pd_split/` 下按时间戳和压测提交编号命名的目录，`--work-dir` 可更换根目录。按 Ctrl+C 只停止压测，保留正在运行的服务和已有结果。
 

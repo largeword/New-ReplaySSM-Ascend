@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import replace
 from importlib.util import find_spec
@@ -27,7 +28,7 @@ from .search import search
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Native logs use ANSI colors even on pipes. Keep the bytes in the log only.
+# Strip terminal controls only when the caller redirects output.
 _ESCAPE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][A-Za-z0-9]|[@-Z\\-_])")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -39,6 +40,26 @@ def clean_line(raw: bytes) -> str:
     if "Can't set cursor because of" in line or re.search(r"\d+%\|.*\|\s*\d+/", line):
         return ""
     return line
+
+
+def _redact(chunks: Iterable[bytes], secret: bytes) -> Iterator[bytes]:
+    """Forward each frame immediately except for a possible partial key at its end."""
+    if not secret:
+        yield from chunks
+        return
+    pending = b""
+    for chunk in chunks:
+        parts = (pending + chunk).split(secret)
+        tail = parts[-1]
+        size = min(len(secret) - 1, len(tail))
+        while size and not tail.endswith(secret[:size]):
+            size -= 1
+        pending = tail[-size:] if size else b""
+        if size:
+            parts[-1] = tail[:-size]
+        yield b"<redacted>".join(parts)
+    if pending:
+        yield pending
 
 
 def execute(
@@ -71,7 +92,10 @@ def execute(
     env["no_proxy"] = env["NO_PROXY"] = ",".join(
         filter(None, (host, env.get("no_proxy"), env.get("NO_PROXY")))
     )
-    env.update(TERM="dumb", NO_COLOR="1", TQDM_DISABLE="1", PYTHONDONTWRITEBYTECODE="1")
+    interactive = sys.stdout.isatty()
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    if not interactive:
+        env.update(TERM="dumb", NO_COLOR="1", TQDM_DISABLE="1")
     if output:
         latest = output / "aisbench.log"
         latest.unlink(missing_ok=True)
@@ -92,30 +116,23 @@ def execute(
             stderr=subprocess.STDOUT,
         )
         try:
-            display = False
+            sys.stdout.flush()
             with process.stdout as pipe:
-                for raw in pipe:
-                    if api_key:
-                        raw = raw.replace(api_key.encode(), b"<redacted>")
+                # Native tqdm redraws with carriage returns, often without a newline.
+                chunks = iter(lambda: pipe.read1(65536), b"") if interactive else iter(pipe)
+                for raw in _redact(chunks, api_key.encode()):
                     combined.write(raw)
                     combined.flush()
                     log.write(raw)
                     log.flush()
-                    line = clean_line(raw)
-                    if not line:
-                        continue
-                    if "Performance Results of task" in line and not warmup:
-                        display = True
-                    if any(tag in line for tag in ("[ERROR", "[CRITICAL", "Traceback", ": error:")):
-                        display = True
-                    # The native monitor redraws a dashboard and transiently warns
-                    # before its status file exists. Keep it in the raw log.
-                    if "Failed to read status file" in line and "[Errno 2]" in line:
-                        continue
-                    if display or "[WARNING]" in line:
+                    if interactive:
+                        sys.stdout.buffer.write(raw)
+                        sys.stdout.buffer.flush()
+                    elif line := clean_line(raw):
                         print(line, flush=True)
             if process.wait():
-                raise RuntimeError(f"AISBench exited with {process.returncode}. See {log_path}")
+                stage = "预热" if warmup else "正式压测"
+                raise RuntimeError(f"AISBench exited with {process.returncode} ({stage}). See {log_path}")
         except BaseException:
             # This session only contains the benchmark and its local workers.
             with suppress(ProcessLookupError):

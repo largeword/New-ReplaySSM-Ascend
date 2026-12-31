@@ -18,16 +18,62 @@ def test_every_monotone_boundary(mode, low, high):
 
         expected = (limit, limit) if limit >= low else None
         assert search(low, high, mode, run) == expected
-        assert low in calls and high in calls
+        assert next(iter(calls)) == high
         assert max(calls.values()) == 2
         if limit >= low:
             assert calls[limit] == 2
         if limit < high:
             assert calls[limit + 1] == 2
         if mode == "full":
-            assert list(calls) == list(range(low, high + 1))
+            assert list(calls) == list(range(high, low - 1, -1))
         else:
             assert calls.total() <= 4 + (high - low).bit_length()
+
+
+@pytest.mark.parametrize(
+    "ceiling_results, expected, first_probes",
+    [
+        ([32, 32], (32, 32), [32, 32]),
+        ([None], (16, 16), [32, 16]),
+        ([32, None], (16, 16), [32, 32, 16]),
+    ],
+)
+def test_binary_starts_at_requested_concurrency(ceiling_results, expected, first_probes):
+    calls = []
+    ceiling = iter(ceiling_results)
+
+    def run(batch):
+        calls.append(batch)
+        if batch == 32:
+            return next(ceiling)
+        return batch if batch <= 16 else None
+
+    assert search(1, 32, "binary", run) == expected
+    assert calls[: len(first_probes)] == first_probes
+    assert 1 not in calls
+    if expected[0] == 32:
+        assert calls == [32, 32]
+
+
+@pytest.mark.parametrize(
+    "low, high, threshold, expected",
+    [
+        (1, 32, 11, [32, 16, 8, 12, 10, 11]),
+        (1, 31, 3, [31, 15, 7, 3, 5, 4]),
+        (6, 32, 6, [32, 16, 8, 6, 7]),
+        (6, 32, 0, [32, 16, 8, 6]),
+    ],
+)
+def test_halves_until_first_pass_then_bisects(low, high, threshold, expected):
+    calls = []
+
+    def run(batch):
+        calls.append(batch)
+        return batch if batch <= threshold else None
+
+    winner = search(low, high, "binary", run)
+    assert calls[: len(expected)] == expected
+    assert winner == ((threshold, threshold) if threshold >= low else None)
 
 
 @pytest.mark.parametrize("mode", ["binary", "full"])

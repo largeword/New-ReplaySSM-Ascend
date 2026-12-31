@@ -18,7 +18,7 @@ POD_INFO = []  # 例如 ["127.0.0.1:9510"]，分离部署时填写 Prefill 节�
 
 @dataclass(frozen=True)
 class Settings:
-    # 只设 concurrency 测固定并发。填写两个毫秒上限后自动搜索，concurrency 为上限。
+    # 只设 concurrency 测固定并发。填写两个毫秒上限后自动搜索，先测 concurrency 指定的上限，超限后逐次减半。
     concurrency: int | None = None
     ttft_ms: float | None = None
     tpot_ms: float | None = None
